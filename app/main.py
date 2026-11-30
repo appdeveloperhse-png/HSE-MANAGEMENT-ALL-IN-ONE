@@ -2796,39 +2796,81 @@ def add_noi_docx_attachments(document, rows):
 
 
 def generate_noi_docx(noi_id, path):
-    """Professional one-page-oriented NOI: coloured label/value pairs, 2x2\" evidence cells, page border."""
-    from docx.shared import RGBColor, Twips
+    """Professional NOI report — coloured L/R form cells, 2x2\" evidence, page border, single-page oriented."""
+    from docx.shared import RGBColor
+    from docx.oxml.ns import qn as _qn
     row = db.fetchone("SELECT * FROM noi_register WHERE id=?", (noi_id,))
     if not row:
         raise ValueError("Notification of Incident record not found.")
-    doc = Document()
-    section = doc.sections[0]
-    # Portrait, tight margins to favour a single page without overlap
-    section.page_width = Inches(8.27)
-    section.page_height = Inches(11.69)
-    section.left_margin = Inches(0.55)
-    section.right_margin = Inches(0.55)
-    section.top_margin = Inches(0.5)
-    section.bottom_margin = Inches(0.5)
-    try:
-        add_docx_page_borders(doc, color="17365D", size="18", space="12")
-    except Exception:
-        logging.exception("NOI page borders")
-    try:
-        add_docx_report_header(doc, "NOTIFICATION OF INCIDENT (NOI)", "NOI", safe(row["number"]), normalize_logo=True)
-    except Exception:
-        add_docx_report_header(doc, "NOTIFICATION OF INCIDENT (NOI)", "NOI", safe(row["number"]))
 
-    # Centre title strip
-    tp = doc.add_paragraph()
-    tp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    tr = tp.add_run(f"NOI No.: {xml_safe(row['number'])}   |   Status: {xml_safe(row['status'])}")
-    tr.bold = True
-    tr.font.size = Pt(11)
+    doc = Document()
+    sec = doc.sections[0]
+    sec.page_width = Inches(8.27)
+    sec.page_height = Inches(11.69)
+    sec.left_margin = Inches(0.5)
+    sec.right_margin = Inches(0.5)
+    sec.top_margin = Inches(0.45)
+    sec.bottom_margin = Inches(0.45)
     try:
-        tr.font.color.rgb = RGBColor(0x17, 0x36, 0x5D)
+        add_docx_page_borders(doc, color="17365D", size="20", space="14")
+    except Exception:
+        logging.exception("NOI borders")
+
+    # === Header table: logo | title | meta ===
+    hdr = doc.add_table(rows=1, cols=3)
+    hdr.autofit = False
+    hdr.alignment = WD_TABLE_ALIGNMENT.CENTER
+    c0, c1, c2 = hdr.rows[0].cells
+    c0.width, c1.width, c2.width = Inches(1.4), Inches(4.2), Inches(1.8)
+    logo = report_logo_path()
+    if logo:
+        try:
+            p = c0.paragraphs[0]
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p.add_run().add_picture(str(logo), width=Inches(1.1))
+        except Exception:
+            c0.text = xml_safe(company_name())
+    else:
+        c0.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+        r = c0.paragraphs[0].add_run(xml_safe(company_name()))
+        r.bold = True
+        r.font.size = Pt(9)
+    c1.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+    r = c1.paragraphs[0].add_run("NOTIFICATION OF INCIDENT")
+    r.bold = True
+    r.font.size = Pt(14)
+    try:
+        r.font.color.rgb = RGBColor(0x17, 0x36, 0x5D)
     except Exception:
         pass
+    r2 = c1.add_paragraph().add_run(xml_safe(company_name()))
+    r2.font.size = Pt(9)
+    c1.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
+    c2.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.LEFT
+    for line in (
+        f"NOI No.: {xml_safe(row['number'])}",
+        f"Doc No.: {document_prefix()}-NOI",
+        f"Status: {xml_safe(row['status'])}",
+        f"Date: {xml_safe(row['report_date'])}",
+    ):
+        p = c2.paragraphs[0] if line.startswith("NOI") else c2.add_paragraph()
+        if line.startswith("NOI"):
+            p = c2.paragraphs[0]
+        rr = p.add_run(line)
+        rr.font.size = Pt(8)
+        rr.bold = True
+    for cell in (c0, c1, c2):
+        set_docx_cell_borders(cell,
+            top={"val": "single", "sz": 12, "color": "17365D"},
+            bottom={"val": "single", "sz": 12, "color": "17365D"},
+            left={"val": "single", "sz": 12, "color": "17365D"},
+            right={"val": "single", "sz": 12, "color": "17365D"})
+        add_docx_cell_shading(cell, "F5F9FC")
+
+    # spacer
+    sp = doc.add_paragraph()
+    sp.paragraph_format.space_before = Pt(4)
+    sp.paragraph_format.space_after = Pt(2)
 
     linked = "Not linked"
     try:
@@ -2838,214 +2880,229 @@ def generate_noi_docx(noi_id, path):
                 linked = safe(inv["number"])
     except Exception:
         pass
+    body_parts = ""
+    try:
+        body_parts = safe(row["body_parts_injured"]) if "body_parts_injured" in row.keys() else ""
+    except Exception:
+        body_parts = ""
 
     pairs = [
-        ("NOI Number", row["number"]), ("Document No.", f"{document_prefix()}-NOI"),
-        ("Report Date", row["report_date"]), ("Incident Date", row["incident_date"]),
-        ("Time Happened", row["happened_time"]), ("Location", row["location"]),
-        ("Project", row["project"]), ("Company", row["company"] or company_name()),
-        ("Department", row["department"]), ("Activity", row["activity"]),
-        ("Incident Type", row["incident_type"]), ("Injury / Harm Type", row["injury_type"]),
-        ("Person Involved", row["person_involved"]), ("Reported By", row["reported_by"]),
-        ("Designation", row["reported_by_designation"]), ("Investigation Required", row["investigation_required"]),
-        ("Body Part(s) Injured", safe(row["body_parts_injured"]) if "body_parts_injured" in row.keys() else ""),
-        ("Linked Investigation", linked),
+        ("NOI Number", row["number"]), ("Report Date", row["report_date"]),
+        ("Incident Date", row["incident_date"]), ("Time Happened", row["happened_time"]),
+        ("Location", row["location"]), ("Project", row["project"]),
+        ("Company", row["company"] or company_name()), ("Department", row["department"]),
+        ("Activity", row["activity"]), ("Incident Type", row["incident_type"]),
+        ("Injury / Harm", row["injury_type"]), ("Person Involved", row["person_involved"]),
+        ("Reported By", row["reported_by"]), ("Designation", row["reported_by_designation"]),
+        ("Investigation Required", row["investigation_required"]), ("Body Part(s)", body_parts or "—"),
+        ("Linked Investigation", linked), ("NOI Status", row["status"]),
     ]
-    # Two-column form: Label (coloured) | Value (white) | Label | Value
-    form = doc.add_table(rows=0, cols=4)
-    form.alignment = WD_TABLE_ALIGNMENT.CENTER
-    form.autofit = False
-    label_w, value_w = Inches(1.45), Inches(2.15)
-    navy = "17365D"
-    light = "E8F1FB"
 
-    def _style_label_cell(cell, text):
-        cell.text = xml_safe(text)
-        add_docx_cell_shading(cell, navy)
+    def paint_label(cell, text_):
+        cell.text = ""
+        p = cell.paragraphs[0]
+        p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+        run = p.add_run(xml_safe(text_))
+        run.bold = True
+        run.font.size = Pt(8)
+        try:
+            run.font.color.rgb = RGBColor(255, 255, 255)
+        except Exception:
+            pass
+        add_docx_cell_shading(cell, "17365D")
         set_docx_cell_borders(cell,
             top={"val": "single", "sz": 4, "color": "FFFFFF"},
             bottom={"val": "single", "sz": 4, "color": "FFFFFF"},
             left={"val": "single", "sz": 4, "color": "FFFFFF"},
             right={"val": "single", "sz": 4, "color": "FFFFFF"})
-        for p in cell.paragraphs:
-            p.paragraph_format.space_before = Pt(1)
-            p.paragraph_format.space_after = Pt(1)
-            for run in p.runs:
-                run.bold = True
-                run.font.size = Pt(8)
-                try:
-                    run.font.color.rgb = RGBColor(255, 255, 255)
-                except Exception:
-                    pass
-        cell.width = label_w
         cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+        cell.width = Inches(1.5)
 
-    def _style_value_cell(cell, text):
-        cell.text = xml_safe(text) or "—"
+    def paint_value(cell, text_):
+        cell.text = ""
+        p = cell.paragraphs[0]
+        run = p.add_run(xml_safe(text_) or "—")
+        run.font.size = Pt(8)
+        try:
+            run.font.color.rgb = RGBColor(0x10, 0x2A, 0x43)
+        except Exception:
+            pass
         add_docx_cell_shading(cell, "FFFFFF")
         set_docx_cell_borders(cell,
-            top={"val": "single", "sz": 6, "color": navy},
-            bottom={"val": "single", "sz": 6, "color": navy},
-            left={"val": "single", "sz": 6, "color": navy},
-            right={"val": "single", "sz": 6, "color": navy})
-        for p in cell.paragraphs:
-            p.paragraph_format.space_before = Pt(1)
-            p.paragraph_format.space_after = Pt(1)
-            for run in p.runs:
-                run.font.size = Pt(8)
-                try:
-                    run.font.color.rgb = RGBColor(0x10, 0x2A, 0x43)
-                except Exception:
-                    pass
-        cell.width = value_w
+            top={"val": "single", "sz": 8, "color": "17365D"},
+            bottom={"val": "single", "sz": 8, "color": "17365D"},
+            left={"val": "single", "sz": 8, "color": "17365D"},
+            right={"val": "single", "sz": 8, "color": "17365D"})
         cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+        cell.width = Inches(2.2)
 
-    # filter empty optional pairs lightly
-    usable = [(a, b) for a, b in pairs if safe(a)]
-    for i in range(0, len(usable), 2):
+    form = doc.add_table(rows=0, cols=4)
+    form.style = "Table Grid"
+    form.alignment = WD_TABLE_ALIGNMENT.CENTER
+    form.autofit = False
+    for i in range(0, len(pairs), 2):
         cells = form.add_row().cells
-        _style_label_cell(cells[0], usable[i][0])
-        _style_value_cell(cells[1], usable[i][1])
-        if i + 1 < len(usable):
-            _style_label_cell(cells[2], usable[i + 1][0])
-            _style_value_cell(cells[3], usable[i + 1][1])
+        paint_label(cells[0], pairs[i][0])
+        paint_value(cells[1], pairs[i][1])
+        if i + 1 < len(pairs):
+            paint_label(cells[2], pairs[i + 1][0])
+            paint_value(cells[3], pairs[i + 1][1])
         else:
-            _style_label_cell(cells[2], "")
-            _style_value_cell(cells[3], "")
+            paint_label(cells[2], "")
+            paint_value(cells[3], "")
 
-    # Description boxes (compact)
-    for heading, value in [("Incident Description / What Happened", row["description"]),
-                           ("Immediate Action Taken", row["immediate_action"])]:
-        if not safe(value).strip():
-            continue
-        hp = doc.add_paragraph()
-        hr = hp.add_run(heading)
-        hr.bold = True
-        hr.font.size = Pt(9)
+    def section_box(title, content):
+        if not safe(content).strip():
+            return
+        p = doc.add_paragraph()
+        p.paragraph_format.space_before = Pt(6)
+        p.paragraph_format.space_after = Pt(2)
+        r = p.add_run(title)
+        r.bold = True
+        r.font.size = Pt(9)
         try:
-            hr.font.color.rgb = RGBColor(0x17, 0x36, 0x5D)
+            r.font.color.rgb = RGBColor(0x17, 0x36, 0x5D)
         except Exception:
             pass
-        bt = doc.add_table(rows=1, cols=1)
-        bt.alignment = WD_TABLE_ALIGNMENT.CENTER
-        c = bt.cell(0, 0)
-        c.text = xml_safe(value)
-        add_docx_cell_shading(c, light)
-        set_docx_cell_borders(c,
-            top={"val": "single", "sz": 8, "color": navy},
-            bottom={"val": "single", "sz": 8, "color": navy},
-            left={"val": "single", "sz": 8, "color": navy},
-            right={"val": "single", "sz": 8, "color": navy})
-        for p in c.paragraphs:
-            for run in p.runs:
-                run.font.size = Pt(8)
-                try:
-                    run.font.color.rgb = RGBColor(0x10, 0x2A, 0x43)
-                except Exception:
-                    pass
+        t = doc.add_table(rows=1, cols=1)
+        t.style = "Table Grid"
+        t.alignment = WD_TABLE_ALIGNMENT.CENTER
+        cell = t.cell(0, 0)
+        cell.text = ""
+        para = cell.paragraphs[0]
+        run = para.add_run(xml_safe(content))
+        run.font.size = Pt(8)
+        try:
+            run.font.color.rgb = RGBColor(0x10, 0x2A, 0x43)
+        except Exception:
+            pass
+        add_docx_cell_shading(cell, "EAF2FA")
+        set_docx_cell_borders(cell,
+            top={"val": "single", "sz": 10, "color": "17365D"},
+            bottom={"val": "single", "sz": 10, "color": "17365D"},
+            left={"val": "single", "sz": 10, "color": "17365D"},
+            right={"val": "single", "sz": 10, "color": "17365D"})
 
-    # Evidence: 2\" x 2\" cells, two per row (left/right)
+    section_box("Incident Description / What Happened", row["description"])
+    section_box("Immediate Action Taken", row["immediate_action"])
+
+    # Evidence 2x2 inch grid
     att_rows = attachment_rows("noi_attachments", noi_id) or []
-    if att_rows:
-        hp = doc.add_paragraph()
-        hr = hp.add_run("Supporting Evidence (2\" × 2\" cells)")
-        hr.bold = True
-        hr.font.size = Pt(9)
-        try:
-            hr.font.color.rgb = RGBColor(0x17, 0x36, 0x5D)
-        except Exception:
-            pass
+    p = doc.add_paragraph()
+    p.paragraph_format.space_before = Pt(6)
+    r = p.add_run("Supporting Evidence")
+    r.bold = True
+    r.font.size = Pt(9)
+    try:
+        r.font.color.rgb = RGBColor(0x17, 0x36, 0x5D)
+    except Exception:
+        pass
+    if not att_rows:
+        doc.add_paragraph("No supporting attachments recorded.").runs[0].font.size = Pt(8)
+    else:
         image_exts = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".webp"}
         items = []
         for idx, ar in enumerate(att_rows, 1):
             raw = safe(ar["file_path"])
             pth = resolve_attachment_path(raw)
             name = Path(str(raw).replace("\\", "/")).name or f"File {idx}"
-            remark = safe(ar["remark"]) if "remark" in ar.keys() else ""
+            remark = ""
+            try:
+                remark = safe(ar["remark"]) if "remark" in ar.keys() else ""
+            except Exception:
+                pass
             stream = None
-            note = name
-            if remark:
-                note = f"{name}\n{remark}"
             if pth and pth.suffix.lower() in image_exts:
                 try:
                     stream = attachment_image_stream(str(pth))
                 except Exception:
                     stream = None
-            items.append({"note": note, "stream": stream})
-        cell_size = Inches(2.0)
-        img_size = Inches(1.7)
+            items.append((name, remark, stream))
         for start in range(0, len(items), 2):
             chunk = items[start:start + 2]
             gt = doc.add_table(rows=1, cols=2)
+            gt.style = "Table Grid"
             gt.alignment = WD_TABLE_ALIGNMENT.CENTER
             gt.autofit = False
-            for c in range(2):
-                cell = gt.rows[0].cells[c]
-                cell.width = cell_size
+            for ci in range(2):
+                cell = gt.rows[0].cells[ci]
+                cell.width = Inches(2.0)
                 set_docx_cell_borders(cell,
-                    top={"val": "single", "sz": 8, "color": navy},
-                    bottom={"val": "single", "sz": 8, "color": navy},
-                    left={"val": "single", "sz": 8, "color": navy},
-                    right={"val": "single", "sz": 8, "color": navy})
+                    top={"val": "single", "sz": 10, "color": "17365D"},
+                    bottom={"val": "single", "sz": 10, "color": "17365D"},
+                    left={"val": "single", "sz": 10, "color": "17365D"},
+                    right={"val": "single", "sz": 10, "color": "17365D"})
                 add_docx_cell_shading(cell, "FFFFFF")
-                if c >= len(chunk):
+                if ci >= len(chunk):
                     cell.text = ""
                     continue
-                item = chunk[c]
-                p0 = cell.paragraphs[0]
-                p0.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                r0 = p0.add_run(item["note"][:80])
-                r0.font.size = Pt(7)
-                r0.bold = True
-                if item["stream"] is not None:
+                name, remark, stream = chunk[ci]
+                cell.text = ""
+                cap = cell.paragraphs[0]
+                cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                rr = cap.add_run(name if not remark else f"{name}\n{remark}")
+                rr.bold = True
+                rr.font.size = Pt(7)
+                if stream is not None:
                     try:
-                        item["stream"].seek(0)
-                        p_img = cell.add_paragraph()
-                        p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                        p_img.add_run().add_picture(item["stream"], width=img_size)
+                        stream.seek(0)
+                        ip = cell.add_paragraph()
+                        ip.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                        ip.add_run().add_picture(stream, width=Inches(1.75))
                     except Exception:
-                        logging.exception("NOI evidence embed")
-    else:
-        p = doc.add_paragraph("No supporting attachments recorded.")
-        p.runs[0].font.size = Pt(8) if p.runs else None
+                        logging.exception("NOI image embed failed")
+                elif not stream:
+                    cell.add_paragraph("(no image preview)").runs[0].font.size = Pt(7)
 
     # Authorization
-    hp = doc.add_paragraph()
-    hr = hp.add_run("Review and Authorization")
-    hr.bold = True
-    hr.font.size = Pt(9)
+    p = doc.add_paragraph()
+    p.paragraph_format.space_before = Pt(8)
+    r = p.add_run("Review and Authorization")
+    r.bold = True
+    r.font.size = Pt(9)
     try:
-        hr.font.color.rgb = RGBColor(0x17, 0x36, 0x5D)
+        r.font.color.rgb = RGBColor(0x17, 0x36, 0x5D)
     except Exception:
         pass
     approvals = doc.add_table(rows=2, cols=3)
+    approvals.style = "Table Grid"
     approvals.alignment = WD_TABLE_ALIGNMENT.CENTER
-    for i, (label, value) in enumerate([("Prepared By", row["prepared_by"]), ("Reviewed By", row["reviewed_by"]), ("Approved By", row["approved_by"])]):
-        approvals.cell(0, i).text = label
-        add_docx_cell_shading(approvals.cell(0, i), navy)
-        for run in approvals.cell(0, i).paragraphs[0].runs:
-            run.bold = True
-            run.font.size = Pt(8)
-            try:
-                run.font.color.rgb = RGBColor(255, 255, 255)
-            except Exception:
-                pass
+    for i, (label, value) in enumerate([
+        ("Prepared By", row["prepared_by"]),
+        ("Reviewed By", row["reviewed_by"]),
+        ("Approved By", row["approved_by"]),
+    ]):
+        approvals.cell(0, i).text = ""
+        hp = approvals.cell(0, i).paragraphs[0]
+        hr = hp.add_run(label)
+        hr.bold = True
+        hr.font.size = Pt(8)
+        try:
+            hr.font.color.rgb = RGBColor(255, 255, 255)
+        except Exception:
+            pass
+        add_docx_cell_shading(approvals.cell(0, i), "17365D")
         approvals.cell(1, i).text = (safe(value) or "________________________") + "\nSignature: __________________\nDate: __________________"
         for run in approvals.cell(1, i).paragraphs[0].runs:
             run.font.size = Pt(8)
-        set_docx_cell_borders(approvals.cell(0, i),
-            top={"val": "single", "sz": 6, "color": navy}, bottom={"val": "single", "sz": 6, "color": navy},
-            left={"val": "single", "sz": 6, "color": navy}, right={"val": "single", "sz": 6, "color": navy})
-        set_docx_cell_borders(approvals.cell(1, i),
-            top={"val": "single", "sz": 6, "color": navy}, bottom={"val": "single", "sz": 6, "color": navy},
-            left={"val": "single", "sz": 6, "color": navy}, right={"val": "single", "sz": 6, "color": navy})
+        add_docx_cell_shading(approvals.cell(1, i), "FFFFFF")
+        for cell in (approvals.cell(0, i), approvals.cell(1, i)):
+            set_docx_cell_borders(cell,
+                top={"val": "single", "sz": 8, "color": "17365D"},
+                bottom={"val": "single", "sz": 8, "color": "17365D"},
+                left={"val": "single", "sz": 8, "color": "17365D"},
+                right={"val": "single", "sz": 8, "color": "17365D"})
+
     footer = doc.sections[0].footer.paragraphs[0]
     footer.alignment = WD_ALIGN_PARAGRAPH.CENTER
     footer.text = ""
-    footer.add_run(f"{company_name()} | Controlled HSE Record | {row['number']}").font.size = Pt(8)
+    fr = footer.add_run(f"{company_name()} | Controlled HSE Record | {row['number']} | NOI Professional Layout")
+    fr.font.size = Pt(7)
+
     try:
         save_docx_validated(doc, path)
     except Exception:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
         doc.save(path)
 
 
@@ -12706,9 +12763,15 @@ class MainWindow(QMainWindow):
         d = QDialog(self)
         d.setWindowTitle(f"Audit Register — {safe(audit['number'])}")
         d.setWindowFlags(d.windowFlags() | Qt.WindowType.WindowMinMaxButtonsHint | Qt.WindowType.WindowCloseButtonHint)
-        d.resize(1380, 780)
-        d.setMinimumSize(900, 560)
+        d.setSizeGripEnabled(True)
+        d.resize(1200, 720)
+        d.setMinimumSize(720, 480)
+        try:
+            fit_dialog_to_desktop(d, 0.94, 0.90)
+        except Exception:
+            pass
         lay = QVBoxLayout(d)
+        lay.setContentsMargins(10, 10, 10, 10)
         title = QLabel(f"AUDIT REGISTER — {safe(audit['number'])}")
         title.setStyleSheet("font-size:22px;font-weight:bold;color:#17365D;")
         lay.addWidget(title)
