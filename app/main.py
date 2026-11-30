@@ -770,6 +770,21 @@ class Database:
         CREATE INDEX IF NOT EXISTS idx_aud_findings_audit ON aud_findings(audit_id);
         CREATE INDEX IF NOT EXISTS idx_aud_notifications_audit ON aud_notifications(audit_id);
         """)
+        # Additive workflow fields on audit notifications
+        try:
+            _an_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(aud_notifications)").fetchall()}
+            for _col, _def in {
+                "prepared_by": "TEXT DEFAULT ''",
+                "reviewed_by": "TEXT DEFAULT ''",
+                "approved_by": "TEXT DEFAULT ''",
+                "revision": "TEXT DEFAULT '00'",
+                "workflow_status": "TEXT DEFAULT 'Draft'",
+            }.items():
+                if _col not in _an_cols:
+                    self.conn.execute(f"ALTER TABLE aud_notifications ADD COLUMN {_col} {_def}")
+            self.conn.commit()
+        except Exception:
+            logging.exception("aud_notifications workflow migration")
 
         # Close-out / tracking workflow for Audit findings (additive only).
         _af_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(aud_findings)").fetchall()}
@@ -4149,6 +4164,11 @@ AUD_CHECKLIST_HEADERS = [
     "CAPA (Yes/No)", "Status"
 ]
 AUD_REGISTER_HEADERS = AUD_CHECKLIST_HEADERS + ["CAPA No.", "Routed To"]
+# Export-only headers: hide CAPA routing columns from printed reports (DB/capa link unchanged)
+AUD_EXPORT_HEADERS = [
+    "Audit No.", "Audit Finding No.", "Auditor Name", "Clause S.No", "Sub Clause",
+    "Checklist Pts", "Evidence", "Corrective Action", "Responsible", "Target Date", "Status"
+]
 
 _AUD_LIBRARY_CACHE = {}
 
@@ -4798,6 +4818,22 @@ def aud_register_table(audit_id):
     return AUD_REGISTER_HEADERS, rows
 
 
+def aud_export_table(audit_id):
+    """Audit findings for Word/PDF/Excel export — CAPA routing columns omitted (links stay in DB)."""
+    aud_sync_capa_stages(audit_id)
+    audit = aud_get(audit_id)
+    rows = []
+    for f in aud_findings(audit_id):
+        if not (safe(f["evidence"]).strip() or safe(f["corrective_action"]).strip()):
+            continue
+        rows.append([
+            safe(audit["number"]), safe(f["finding_no"]), safe(f["auditor_name"]), safe(f["clause_sno"]),
+            safe(f["sub_clause"]), safe(f["checklist_pts"]), safe(f["evidence"]), safe(f["corrective_action"]),
+            safe(f["responsible"]), safe(f["target_date"]), safe(f["status"]),
+        ])
+    return AUD_EXPORT_HEADERS, rows
+
+
 # ------------------------------------------------------------
 # Notifications
 # ------------------------------------------------------------
@@ -4826,7 +4862,8 @@ def aud_save_notification(audit_id, data):
         raise ValueError("Please complete: " + ", ".join(missing) + ".")
     now = aud_ts()
     cols = ("to_party", "from_party", "subject", "scope", "audit_date", "audit_time", "venue", "auditee",
-            "audit_team", "reference_docs", "remarks")
+            "audit_team", "reference_docs", "remarks", "prepared_by", "reviewed_by", "approved_by",
+            "revision", "workflow_status")
     values = tuple(safe(data.get(c)).strip() for c in cols)
     existing = aud_get_notification(audit_id)
     if existing:
@@ -4845,7 +4882,7 @@ def aud_save_notification(audit_id, data):
 # ------------------------------------------------------------
 def aud_export_excel(audit_id, path):
     audit = aud_get(audit_id)
-    headers, rows = aud_register_table(audit_id)
+    headers, rows = aud_export_table(audit_id)
     wb = Workbook()
     ws = wb.active
     ws.title = "Audit Register"
@@ -4899,12 +4936,12 @@ def aud_export_excel(audit_id, path):
             cell = ws.cell(row=ri, column=c, value=xml_safe(val))
             cell.border = border
             cell.alignment = Alignment(wrap_text=True, vertical="top")
-    widths = [20, 24, 16, 10, 16, 40, 28, 32, 16, 12, 9, 12, 18, 22]
+    widths = [18, 22, 16, 10, 14, 36, 28, 30, 16, 12, 12]
     from openpyxl.utils import get_column_letter
     for c, wd in enumerate(widths, 1):
         ws.column_dimensions[get_column_letter(c)].width = wd
     total = len(rows)
-    closed = sum(1 for x in rows if x[11] == "Closed")
+    closed = sum(1 for x in rows if x and safe(x[-1]) == "Closed")
     ws.cell(row=header_row + total + 2, column=1, value=f"Total findings: {total}   |   Open: {total - closed}   |   Closed: {closed}").font = Font(bold=True)
     ws.freeze_panes = ws.cell(row=header_row + 1, column=3)
     if total:
@@ -4922,9 +4959,13 @@ def aud_export_word(audit_id, path):
     audit = aud_get(audit_id)
     if not audit:
         raise ValueError("Audit record not found.")
-    headers, rows = aud_register_table(audit_id)
+    headers, rows = aud_export_table(audit_id)
     document = Document()
     set_docx_landscape(document)
+    try:
+        add_docx_page_borders(document, color="17365D", size="24", space="18")
+    except Exception:
+        logging.exception("audit word page borders")
     add_docx_report_header(document, "AUDIT REGISTER", "AUD", safe(audit["number"]))
     p = document.add_paragraph()
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -4975,17 +5016,16 @@ def aud_export_word(audit_id, path):
                 cells[i].text = xml_safe(val)
     style_docx_table(table, header=True, font_size=7)
     # Safe column widths — never index past available cells/headers.
-    widths = [0.95, 1.1, 0.7, 0.45, 0.65, 1.55, 1.0, 1.15, 0.7, 0.65, 0.4, 0.5, 0.75, 0.9]
+    widths = [0.95, 1.1, 0.75, 0.5, 0.7, 1.7, 1.2, 1.3, 0.85, 0.75, 0.65]
     for row in table.rows:
         for i, cell in enumerate(row.cells):
             if i < len(widths):
                 cell.width = Inches(widths[i])
     total = len(rows)
-    closed = sum(1 for x in rows if len(x) > 11 and x[11] == "Closed")
-    capa_yes = sum(1 for x in rows if len(x) > 10 and x[10] == "Yes")
+    # Status is last column in export table
+    closed = sum(1 for x in rows if x and safe(x[-1]) == "Closed")
     sp = document.add_paragraph()
-    sr = sp.add_run(f"Total findings: {total}   |   Open: {total - closed}   |   Closed: {closed}   |   "
-                    f"CAPA routed: {capa_yes}")
+    sr = sp.add_run(f"Total findings: {total}   |   Closed: {closed}   |   Open / other: {total - closed}")
     sr.bold = True
     sr.font.size = Pt(9)
 
@@ -5034,15 +5074,28 @@ def aud_export_word(audit_id, path):
         document.add_paragraph(
             f"Finding {xml_safe(f['finding_no'])}: {xml_safe(safe(f['observation_text']) or safe(f['checklist_pts']) or '')[:120]}"
         )
+        # Embed in pairs (2 per row style via sequential 3.2" images)
         for p in uniq:
             try:
+                stream = None
+                try:
+                    stream = attachment_image_stream(str(p))
+                except Exception:
+                    stream = None
                 pp = document.add_paragraph()
                 pp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                pp.add_run().add_picture(str(p), width=Inches(3.2))
+                if stream is not None:
+                    stream.seek(0)
+                    pp.add_run().add_picture(stream, width=Inches(3.2))
+                else:
+                    pp.add_run().add_picture(str(p), width=Inches(3.2))
                 cap = document.add_paragraph(Path(p).name)
                 cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                for run in cap.runs:
+                    run.font.size = Pt(8)
             except Exception:
                 logging.exception("Could not embed audit evidence image %s", p)
+                document.add_paragraph(f"(Could not embed: {Path(p).name})")
                 document.add_paragraph(f"(Could not embed image: {Path(p).name})")
     if not embedded_any:
         document.add_paragraph("No image evidence was available to embed for this audit.")
@@ -5058,7 +5111,7 @@ def aud_export_pdf(audit_id, path):
     audit = aud_get(audit_id)
     if not audit:
         raise ValueError("Audit record not found.")
-    headers, rows = aud_register_table(audit_id)
+    headers, rows = aud_export_table(audit_id)
     styles = getSampleStyleSheet()
     def pdf_text(value):
         """Escape untrusted database text before passing it to ReportLab Paragraph."""
@@ -5089,10 +5142,10 @@ def aud_export_pdf(audit_id, path):
         ("RIGHTPADDING", (0, 0), (-1, -1), 5),
     ]))
     story.extend([meta_table, Spacer(1, 10)])
-    closed = sum(1 for row in rows if row[11] == "Closed")
+    closed = sum(1 for row in rows if row and safe(row[-1]) == "Closed")
     story.append(Paragraph(
         f"Total checklist findings: {len(rows)} &nbsp;&nbsp; Open / other: {len(rows)-closed} "
-        f"&nbsp;&nbsp; Closed: {closed} &nbsp;&nbsp; CAPA linked: {sum(1 for row in rows if row[10]=='Yes')}",
+        f"&nbsp;&nbsp; Closed: {closed}",
         styles["Normal"]))
     story.append(Spacer(1, 6))
     wrapped_headers = [Paragraph(f"<b>{pdf_text(h)}</b>", styles["BodyText"]) for h in headers]
@@ -5101,7 +5154,7 @@ def aud_export_pdf(audit_id, path):
         data.append([Paragraph(pdf_text(value), styles["BodyText"]) for value in row])
     if len(data) == 1:
         data.append([Paragraph("No checklist findings have been saved.", styles["BodyText"])] + [""] * (len(headers)-1))
-    widths = [72, 82, 55, 40, 58, 125, 95, 105, 58, 48, 42, 48, 70, 72]
+    widths = [72, 82, 55, 40, 58, 130, 100, 110, 65, 55, 55]
     table = Table(data, colWidths=widths, repeatRows=1, hAlign="LEFT")
     table.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#17365D")),
@@ -5128,12 +5181,18 @@ def aud_export_pdf(audit_id, path):
     ]))
     story.append(signature)
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    doc = SimpleDocTemplate(str(path), pagesize=landscape(A4), rightMargin=22, leftMargin=22, topMargin=24, bottomMargin=24)
-    doc.build(story)
+    doc = SimpleDocTemplate(str(path), pagesize=landscape(A4), rightMargin=28, leftMargin=28, topMargin=30, bottomMargin=30)
+    def _page_border(canvas, document):
+        canvas.saveState()
+        canvas.setStrokeColor(colors.HexColor("#17365D"))
+        canvas.setLineWidth(1.5)
+        canvas.rect(18, 18, landscape(A4)[0] - 36, landscape(A4)[1] - 36)
+        canvas.restoreState()
+    doc.build(story, onFirstPage=_page_border, onLaterPages=_page_border)
 
 
 def aud_export_notification_word(audit_id, path):
-    """Professional 'Invites Document': logo, 'Audit Notification' heading, document number, details table."""
+    """Professional Audit Notification: logo, document no., revision, page borders, signatures."""
     from docx.shared import RGBColor
     audit = aud_get(audit_id)
     note = aud_get_notification(audit_id)
@@ -5141,47 +5200,71 @@ def aud_export_notification_word(audit_id, path):
         raise ValueError("Save the notification before exporting.")
     document = Document()
     section = document.sections[0]
-    section.left_margin = section.right_margin = Inches(0.9)
-    section.top_margin = Inches(0.7)
-    section.bottom_margin = Inches(0.7)
-    lp = document.add_paragraph()
-    lp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    logo = report_logo_path()
-    if logo:
-        try:
-            lp.add_run().add_picture(str(logo), width=Inches(1.7))
-        except Exception:
-            logging.exception("Notification logo failed")
-            lp.add_run(xml_safe(company_name())).bold = True
-    else:
-        cr = lp.add_run(xml_safe(company_name()))
-        cr.bold = True
-        cr.font.size = Pt(16)
-    if logo:
-        cp = document.add_paragraph()
-        cp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        c = cp.add_run(xml_safe(company_name()))
-        c.bold = True
-        c.font.size = Pt(11)
-    tp = document.add_paragraph()
-    tp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    tr = tp.add_run("Audit Notification")
-    tr.bold = True
-    tr.font.size = Pt(22)
-    tr.font.color.rgb = RGBColor(0x17, 0x36, 0x5D)
-    dp = document.add_paragraph()
-    dp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    dr = dp.add_run(f"Document Number: {xml_safe(note['doc_number'])}")
-    dr.bold = True
-    dr.font.size = Pt(11)
+    section.left_margin = section.right_margin = Inches(0.75)
+    section.top_margin = Inches(0.65)
+    section.bottom_margin = Inches(0.65)
+    try:
+        add_docx_page_borders(document, color="17365D", size="24", space="18")
+    except Exception:
+        logging.exception("notification page borders")
+    # Header block: logo | title | doc meta
+    try:
+        add_docx_report_header(
+            document,
+            "AUDIT NOTIFICATION",
+            "ANOT",
+            safe(note["doc_number"]),
+            normalize_logo=True,
+        )
+    except Exception:
+        logging.exception("notification header")
+        lp = document.add_paragraph()
+        lp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        logo = report_logo_path()
+        if logo:
+            try:
+                lp.add_run().add_picture(str(logo), width=Inches(1.5))
+            except Exception:
+                pass
+        tp = document.add_paragraph()
+        tp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        tr = tp.add_run("Audit Notification")
+        tr.bold = True
+        tr.font.size = Pt(18)
+    # Document control line
+    rev = "00"
+    try:
+        rev = safe(note["revision"]) if "revision" in note.keys() and safe(note["revision"]) else "00"
+    except Exception:
+        rev = "00"
+    meta = document.add_paragraph()
+    meta.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    mr = meta.add_run(
+        f"Document No.: {xml_safe(note['doc_number'])}    |    "
+        f"Revision: {xml_safe(rev)}    |    "
+        f"Date: {xml_safe(safe(note['updated_at'])[:10] or safe(note['created_at'])[:10] or date.today().strftime('%Y-%m-%d'))}"
+    )
+    mr.bold = True
+    mr.font.size = Pt(10)
     document.add_paragraph()
     audit_date = safe(note["audit_date"]) or safe(audit["audit_date"])
     pairs = [
-        ("Document Number", note["doc_number"]), ("Audit Number", audit["number"]), ("Audit Type", audit["audit_type"]),
-        ("To", note["to_party"]), ("From", note["from_party"]), ("Subject", note["subject"]), ("Scope", note["scope"]),
-        ("Audit Date", audit_date), ("Time", note["audit_time"]), ("Venue / Location", note["venue"] or audit["location"]),
-        ("Auditee", note["auditee"] or audit["auditee"]), ("Audit Team / Auditor", note["audit_team"] or audit["auditor"]),
-        ("Procedures / Documents for Review", note["reference_docs"]), ("Remarks", note["remarks"]),
+        ("Document Number", note["doc_number"]),
+        ("Revision", rev),
+        ("Audit Number", audit["number"]),
+        ("Audit Type", audit["audit_type"]),
+        ("To", note["to_party"]),
+        ("From", note["from_party"]),
+        ("Subject", note["subject"]),
+        ("Scope", note["scope"]),
+        ("Audit Date", audit_date),
+        ("Time", note["audit_time"]),
+        ("Venue / Location", note["venue"] or audit["location"]),
+        ("Auditee", note["auditee"] or audit["auditee"]),
+        ("Audit Team / Auditor", note["audit_team"] or audit["auditor"]),
+        ("Procedures / Documents for Review", note["reference_docs"]),
+        ("Remarks", note["remarks"]),
+        ("Workflow Status", safe(note["workflow_status"]) if "workflow_status" in note.keys() else "Draft"),
         ("Date of Issue", safe(note["updated_at"])[:10]),
     ]
     table = document.add_table(rows=0, cols=2)
@@ -5197,8 +5280,11 @@ def aud_export_notification_word(audit_id, path):
         add_docx_cell_shading(cells[0], "17365D")
         for run in cells[0].paragraphs[0].runs:
             run.bold = True
-            run.font.color.rgb = RGBColor(255, 255, 255)
-        for cell, wd in ((cells[0], 2.1), (cells[1], 4.6)):
+            try:
+                run.font.color.rgb = RGBColor(255, 255, 255)
+            except Exception:
+                pass
+        for cell, wd in ((cells[0], 2.2), (cells[1], 4.8)):
             cell.width = Inches(wd)
             cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
             for para in cell.paragraphs:
@@ -5206,8 +5292,33 @@ def aud_export_notification_word(audit_id, path):
                 para.paragraph_format.space_after = Pt(3)
                 for run in para.runs:
                     run.font.size = Pt(10)
+    # Signature block — Prepared / Reviewed / Approved
+    document.add_paragraph()
+    document.add_heading("Authorization", level=2)
+    sig = document.add_table(rows=2, cols=3)
+    sig.style = "Table Grid"
+    labels = ["Prepared By", "Reviewed By", "Approved By"]
+    try:
+        vals = [
+            safe(note["prepared_by"]) if "prepared_by" in note.keys() else "",
+            safe(note["reviewed_by"]) if "reviewed_by" in note.keys() else "",
+            safe(note["approved_by"]) if "approved_by" in note.keys() else "",
+        ]
+    except Exception:
+        vals = ["", "", ""]
+    for i, lab in enumerate(labels):
+        sig.rows[0].cells[i].text = lab
+        add_docx_cell_shading(sig.rows[0].cells[i], "DCE6F1")
+        for run in sig.rows[0].cells[i].paragraphs[0].runs:
+            run.bold = True
+        name = vals[i] or "________________________"
+        sig.rows[1].cells[i].text = f"Name: {name}\nSignature: ____________________\nDate: ____________________"
+    style_docx_table(sig, header=True, font_size=9)
     add_docx_footer(document)
     save_docx_validated(document, path)
+
+
+
 
 
 # ============================================================
@@ -12205,19 +12316,27 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(tab)
         cards = QHBoxLayout()
         labels = {}
+        card_boxes = {}
         for key, title in [("conducted", "Total Audits Conducted"), ("findings", "Total Findings"),
                            ("open", "Open Findings"), ("capa", "Findings Pending in CAPA")]:
             box = QGroupBox(title)
+            box.setCursor(Qt.CursorShape.PointingHandCursor)
+            box.setStyleSheet("QGroupBox{border:2px solid #17365D;border-radius:8px;margin-top:8px;font-weight:700;}")
             bl = QVBoxLayout(box)
             lab = QLabel("0")
             lab.setStyleSheet("font-size:30px;font-weight:bold;color:#17365D;")
             lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
             bl.addWidget(lab)
+            hint = QLabel("Click to view")
+            hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            hint.setStyleSheet("color:#64748B;font-size:10px;")
+            bl.addWidget(hint)
             cards.addWidget(box)
             labels[key] = lab
+            card_boxes[key] = box
         lay.addLayout(cards)
         top = QHBoxLayout()
-        top.addWidget(QLabel("<b>Audit Summary</b> — click an Audit Number to open its complete Audit Register."), 1)
+        top.addWidget(QLabel("<b>Audit Summary</b> — click a KPI card or an Audit Number to open related records."), 1)
         search = QLineEdit()
         search.setPlaceholderText("Search audit number, type or status...")
         search.setFixedWidth(320)
@@ -12241,7 +12360,6 @@ class MainWindow(QMainWindow):
                     if not needle or needle in " ".join([safe(a["number"]), safe(a["audit_type"]), safe(a["status"])]).lower()]
             table.setRowCount(len(rows))
             for ri, a in enumerate(rows):
-                # Summary level shows ONLY the parent Audit Number - never finding numbers.
                 table.setItem(ri, 0, self._aud_item(a["number"], a["id"], link=True))
                 table.setItem(ri, 1, self._aud_item(a["audit_type"], a["id"]))
                 table.setItem(ri, 2, self._aud_item(a["audit_date"], a["id"]))
@@ -12251,6 +12369,149 @@ class MainWindow(QMainWindow):
             item = table.item(row, 0)
             if item is not None and item.data(Qt.ItemDataRole.UserRole):
                 self._aud_register_dialog(int(item.data(Qt.ItemDataRole.UserRole)), load)
+
+        def open_kpi_findings(kind):
+            """Dialog of related findings/audits for a dashboard KPI with Word/PDF/Excel export."""
+            aud_sync_capa_stages()
+            findings = []
+            title = "Related records"
+            if kind == "conducted":
+                audits = list(aud_list(AUD_CONDUCTED_STATUSES) or [])
+                title = f"Audits Conducted ({len(audits)})"
+                # Show audits in dialog then allow open register
+                dlg = QDialog(self); dlg.setWindowTitle(title)
+                try: fit_dialog_to_desktop(dlg, 0.85, 0.8)
+                except Exception: dlg.resize(900, 600)
+                v = QVBoxLayout(dlg)
+                v.addWidget(QLabel(f"<b>{title}</b> — double-click to open Audit Register"))
+                t = self._aud_table(["Audit Number", "Type", "Date", "Location", "Status"])
+                self._aud_readonly(t)
+                t.setRowCount(len(audits))
+                for ri, a in enumerate(audits):
+                    for ci, k in enumerate(("number", "audit_type", "audit_date", "location", "status")):
+                        t.setItem(ri, ci, self._aud_item(a[k], a["id"], link=(ci==0)))
+                v.addWidget(t, 1)
+                def open_a(r, c=0):
+                    it = t.item(r, 0)
+                    if it and it.data(Qt.ItemDataRole.UserRole):
+                        self._aud_register_dialog(int(it.data(Qt.ItemDataRole.UserRole)), load)
+                t.cellDoubleClicked.connect(open_a)
+                bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+                bb.rejected.connect(dlg.reject); bb.accepted.connect(dlg.accept)
+                v.addWidget(bb)
+                dlg.exec(); return
+
+            # findings-based KPIs
+            all_f = db.fetchall(
+                "SELECT f.*, a.number AS audit_number, a.audit_type, a.audit_date, a.location "
+                "FROM aud_findings f LEFT JOIN audits a ON a.id=f.audit_id ORDER BY f.id DESC"
+            ) or []
+            if kind == "findings":
+                findings = [f for f in all_f if safe(f["evidence"]).strip() or safe(f["corrective_action"]).strip()]
+                title = f"Total Findings ({len(findings)})"
+            elif kind == "open":
+                findings = [f for f in all_f if safe(f["status"]).lower() not in ("closed",) and (safe(f["closeout_status"] or "").lower() not in ("closed",))]
+                findings = [f for f in findings if safe(f["evidence"]).strip() or safe(f["corrective_action"]).strip() or safe(f["checklist_pts"]).strip()]
+                title = f"Open Findings ({len(findings)})"
+            elif kind == "capa":
+                findings = [f for f in all_f if safe(f["capa_required"]).lower() == "yes" and safe(f["route_stage"]) and "capa" in safe(f["route_stage"]).lower()]
+                if not findings:
+                    findings = [f for f in all_f if safe(f["capa_required"]).lower() == "yes" and safe(f["status"]).lower() != "closed"]
+                title = f"Findings Pending in CAPA ({len(findings)})"
+
+            dlg = QDialog(self); dlg.setWindowTitle(title)
+            try: fit_dialog_to_desktop(dlg, 0.9, 0.85)
+            except Exception: dlg.resize(1000, 650)
+            v = QVBoxLayout(dlg)
+            v.addWidget(QLabel(f"<b>{title}</b> — related audit findings. Export Word / PDF / Excel available."))
+            t = self._aud_table(["Audit No.", "Finding No.", "Observation / Evidence", "Corrective Action", "Status", "Responsible", "Target"])
+            self._aud_readonly(t)
+            t.setRowCount(len(findings))
+            for ri, f in enumerate(findings):
+                obs = safe(f["observation_text"]) if "observation_text" in f.keys() else ""
+                if not obs:
+                    obs = safe(f["evidence"]) or safe(f["checklist_pts"])
+                vals = [f["audit_number"], f["finding_no"], obs[:120], f["corrective_action"], f["status"], f["responsible"], f["target_date"]]
+                for ci, val in enumerate(vals):
+                    t.setItem(ri, ci, self._aud_item(val, f["id"]))
+            t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+            v.addWidget(t, 1)
+            btns = QHBoxLayout()
+            b_word = QPushButton("Export Word"); b_pdf = QPushButton("Export PDF"); b_xls = QPushButton("Export Excel"); b_close = QPushButton("Close")
+            for b in (b_word, b_pdf, b_xls, b_close):
+                b.setMinimumHeight(34); btns.addWidget(b)
+            v.addLayout(btns)
+
+            def _export(fmt):
+                if not findings:
+                    QMessageBox.information(dlg, "Export", "No findings to export."); return
+                # Export first related audit if single, else multi-audit simple table
+                audit_ids = []
+                for f in findings:
+                    try:
+                        aid = int(f["audit_id"])
+                        if aid not in audit_ids:
+                            audit_ids.append(aid)
+                    except Exception:
+                        pass
+                if len(audit_ids) == 1:
+                    aid = audit_ids[0]
+                    audit = aud_get(aid)
+                    num = safe(audit["number"]) if audit else "Audit"
+                    if fmt == "word":
+                        pth, _ = QFileDialog.getSaveFileName(dlg, "Export Word", str(REPORT_DIR / f"{num}_Findings.docx"), "Word (*.docx)")
+                        if not pth: return
+                        if not pth.lower().endswith(".docx"): pth += ".docx"
+                        try:
+                            aud_export_word(aid, pth)
+                            QMessageBox.information(dlg, "Exported", pth)
+                        except Exception as exc:
+                            QMessageBox.critical(dlg, "Export Failed", str(exc))
+                    elif fmt == "pdf":
+                        pth, _ = QFileDialog.getSaveFileName(dlg, "Export PDF", str(REPORT_DIR / f"{num}_Findings.pdf"), "PDF (*.pdf)")
+                        if not pth: return
+                        if not pth.lower().endswith(".pdf"): pth += ".pdf"
+                        try:
+                            aud_export_pdf(aid, pth)
+                            QMessageBox.information(dlg, "Exported", pth)
+                        except Exception as exc:
+                            QMessageBox.critical(dlg, "Export Failed", str(exc))
+                    else:
+                        pth, _ = QFileDialog.getSaveFileName(dlg, "Export Excel", str(REPORT_DIR / f"{num}_Findings.xlsx"), "Excel (*.xlsx)")
+                        if not pth: return
+                        if not pth.lower().endswith(".xlsx"): pth += ".xlsx"
+                        try:
+                            aud_export_excel(aid, pth)
+                            QMessageBox.information(dlg, "Exported", pth)
+                        except Exception as exc:
+                            QMessageBox.critical(dlg, "Export Failed", str(exc))
+                else:
+                    # Multi-audit: simple Excel/Word list
+                    pth, _ = QFileDialog.getSaveFileName(dlg, "Export Excel", str(REPORT_DIR / "Audit_KPI_Findings.xlsx"), "Excel (*.xlsx)")
+                    if not pth: return
+                    if not pth.lower().endswith(".xlsx"): pth += ".xlsx"
+                    try:
+                        wb = Workbook(); ws = wb.active; ws.title = "Findings"
+                        headers = ["Audit No.", "Finding No.", "Observation", "Corrective Action", "Status", "Responsible", "Target"]
+                        ws.append(headers)
+                        for f in findings:
+                            obs = safe(f["observation_text"]) if "observation_text" in f.keys() else ""
+                            if not obs: obs = safe(f["evidence"]) or safe(f["checklist_pts"])
+                            ws.append([safe(f["audit_number"]), safe(f["finding_no"]), obs, safe(f["corrective_action"]),
+                                       safe(f["status"]), safe(f["responsible"]), safe(f["target_date"])])
+                        wb.save(pth)
+                        QMessageBox.information(dlg, "Exported", pth)
+                    except Exception as exc:
+                        QMessageBox.critical(dlg, "Export Failed", str(exc))
+
+            b_word.clicked.connect(lambda: _export("word"))
+            b_pdf.clicked.connect(lambda: _export("pdf"))
+            b_xls.clicked.connect(lambda: _export("excel"))
+            b_close.clicked.connect(dlg.accept)
+            dlg.exec()
+
+        for key, box in card_boxes.items():
+            box.mousePressEvent = (lambda e, k=key: open_kpi_findings(k))
 
         table.cellClicked.connect(lambda r, c: open_register(r) if c == 0 else None)
         table.cellDoubleClicked.connect(open_register)
@@ -13352,13 +13613,49 @@ class MainWindow(QMainWindow):
         evidence_box = QGroupBox("Close-out Evidence")
         el = QVBoxLayout(evidence_box)
         evidence_list = QListWidget()
+        evidence_paths = []
         for a in aud_finding_attachments(finding_id):
-            evidence_list.addItem(f"{Path(safe(a['file_path'])).name}  ({safe(a['attachment_type'])})")
+            fp = safe(a["file_path"])
+            evidence_paths.append(fp)
+            item = QListWidgetItem(f"{Path(fp).name}  ({safe(a['attachment_type'])})")
+            item.setData(Qt.ItemDataRole.UserRole, fp)
+            evidence_list.addItem(item)
         if evidence_list.count() == 0 and safe(f["closeout_evidence"]):
             for name in safe(f["closeout_evidence"]).split(";"):
                 if name.strip():
                     evidence_list.addItem(name.strip())
+        preview = QLabel("Select a file to preview")
+        preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        preview.setMinimumHeight(160)
+        preview.setStyleSheet("background:#ffffff;border:1px solid #94a3b8;border-radius:4px;")
+        def show_preview():
+            item = evidence_list.currentItem()
+            if not item:
+                return
+            fp = item.data(Qt.ItemDataRole.UserRole) or ""
+            if not fp:
+                # try resolve by name
+                name = item.text().split("  (")[0].strip()
+                for a in aud_finding_attachments(finding_id):
+                    if Path(safe(a["file_path"])).name == name:
+                        fp = safe(a["file_path"]); break
+            p = Path(fp) if fp else None
+            if p and p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}:
+                pix = QPixmap(str(p))
+                if not pix.isNull():
+                    preview.setPixmap(pix.scaled(360, 150, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+                    return
+            if p and p.is_file():
+                preview.setText(f"{p.name}\n(non-image — double-click list to open)")
+            else:
+                preview.setText("File not available for preview")
+        evidence_list.currentItemChanged.connect(lambda *_: show_preview())
+        evidence_list.itemDoubleClicked.connect(lambda it: QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(it.data(Qt.ItemDataRole.UserRole) or "").resolve()))) if it and it.data(Qt.ItemDataRole.UserRole) else None)
+        el.addWidget(preview)
         el.addWidget(evidence_list)
+        if evidence_list.count():
+            evidence_list.setCurrentRow(0)
+            show_preview()
         pending_paths = []
         path_row = QHBoxLayout()
         path_edit = QLineEdit(); path_edit.setPlaceholderText("Selected file path…")
@@ -13898,15 +14195,32 @@ class MainWindow(QMainWindow):
         form.addRow("Procedures / Documents for Review:", refs_edit)
         form.addRow("Remarks:", remarks_edit)
         lay.addWidget(box)
+        wf_row = QHBoxLayout()
+        prepared_edit = QLineEdit(); prepared_edit.setPlaceholderText("Prepared by (full name)")
+        reviewed_edit = QLineEdit(); reviewed_edit.setPlaceholderText("Reviewed by")
+        approved_edit = QLineEdit(); approved_edit.setPlaceholderText("Approved by")
+        revision_edit = QLineEdit("00"); revision_edit.setMaximumWidth(80)
+        wf_status_lab = QLabel("Workflow: Draft")
+        wf_status_lab.setStyleSheet("font-weight:800;color:#17365D;")
+        for lab, w in (("Prepared By", prepared_edit), ("Reviewed By", reviewed_edit), ("Approved By", approved_edit), ("Rev.", revision_edit)):
+            wf_row.addWidget(QLabel(lab)); wf_row.addWidget(w)
+        wf_row.addWidget(wf_status_lab)
+        lay.addLayout(wf_row)
         btns = QHBoxLayout()
         save_btn = QPushButton("Save")
-        export_btn = QPushButton("Export to Word")
-        for b in (save_btn, export_btn):
+        submit_btn = QPushButton("Submit")
+        review_btn = QPushButton("Review")
+        approve_btn = QPushButton("Approve")
+        export_btn = QPushButton("Export Professional Word")
+        for b in (save_btn, submit_btn, review_btn, approve_btn, export_btn):
             b.setMinimumHeight(38)
-            b.setMinimumWidth(150)
+            b.setMinimumWidth(120)
         save_btn.setStyleSheet("font-weight:bold;background:#17365D;color:white;")
         btns.addStretch(1)
         btns.addWidget(save_btn)
+        btns.addWidget(submit_btn)
+        btns.addWidget(review_btn)
+        btns.addWidget(approve_btn)
         btns.addWidget(export_btn)
         lay.addLayout(btns)
         lay.addStretch(1)
@@ -13915,8 +14229,11 @@ class MainWindow(QMainWindow):
                   team_edit, refs_edit, remarks_edit]
 
         def clear_fields():
-            for w in (to_edit, from_edit, subject_edit, scope_edit, time_edit, venue_edit, auditee_edit, team_edit, refs_edit, remarks_edit):
+            for w in (to_edit, from_edit, subject_edit, scope_edit, time_edit, venue_edit, auditee_edit, team_edit, refs_edit, remarks_edit, prepared_edit, reviewed_edit, approved_edit):
                 w.clear()
+            revision_edit.setText("00")
+            wf_status_lab.setText("Workflow: Draft")
+            wf_status_lab._status = "Draft"
             date_edit.setDate(QDate.currentDate())
             doc_label.setText("—")
             type_label.setText("—")
@@ -13948,6 +14265,16 @@ class MainWindow(QMainWindow):
                 team_edit.setText(safe(note["audit_team"]))
                 refs_edit.setText(safe(note["reference_docs"]))
                 remarks_edit.setPlainText(safe(note["remarks"]))
+                try:
+                    prepared_edit.setText(safe(note["prepared_by"]) if "prepared_by" in note.keys() else "")
+                    reviewed_edit.setText(safe(note["reviewed_by"]) if "reviewed_by" in note.keys() else "")
+                    approved_edit.setText(safe(note["approved_by"]) if "approved_by" in note.keys() else "")
+                    revision_edit.setText(safe(note["revision"]) if "revision" in note.keys() and safe(note["revision"]) else "00")
+                    st = safe(note["workflow_status"]) if "workflow_status" in note.keys() else "Draft"
+                    wf_status_lab.setText(f"Workflow: {st or 'Draft'}")
+                    wf_status_lab._status = st or "Draft"
+                except Exception:
+                    pass
                 export_btn.setEnabled(True)
             else:
                 doc_label.setText("Assigned on save")
@@ -13983,7 +14310,10 @@ class MainWindow(QMainWindow):
             data = {"to_party": to_edit.text(), "from_party": from_edit.text(), "subject": subject_edit.text(),
                     "scope": scope_edit.toPlainText(), "audit_date": date_edit.date().toString("yyyy-MM-dd"),
                     "audit_time": time_edit.text(), "venue": venue_edit.text(), "auditee": auditee_edit.text(),
-                    "audit_team": team_edit.text(), "reference_docs": refs_edit.text(), "remarks": remarks_edit.toPlainText()}
+                    "audit_team": team_edit.text(), "reference_docs": refs_edit.text(), "remarks": remarks_edit.toPlainText(),
+                    "prepared_by": prepared_edit.text().strip(), "reviewed_by": reviewed_edit.text().strip(),
+                    "approved_by": approved_edit.text().strip(), "revision": revision_edit.text().strip() or "00",
+                    "workflow_status": getattr(wf_status_lab, "_status", None) or "Draft"}
             try:
                 aud_save_notification(state["audit_id"], data)
             except ValueError as exc:
@@ -14017,8 +14347,28 @@ class MainWindow(QMainWindow):
                 logging.exception("Audit notification export failed")
                 QMessageBox.critical(tab, "Export Failed", f"Unable to create the Word document.\n\n{exc}")
 
+        def set_workflow(status, require_field=None):
+            if state["audit_id"] is None:
+                return
+            if require_field == "prepared" and not prepared_edit.text().strip():
+                QMessageBox.warning(tab, "Required", "Enter Prepared By name before submit."); return
+            if require_field == "reviewed" and not reviewed_edit.text().strip():
+                name, ok = QInputDialog.getText(tab, "Review Notification", "Reviewed By — full name:")
+                if not ok or not name.strip(): return
+                reviewed_edit.setText(name.strip())
+            if require_field == "approved" and not approved_edit.text().strip():
+                name, ok = QInputDialog.getText(tab, "Approve Notification", "Approved By — full name:")
+                if not ok or not name.strip(): return
+                approved_edit.setText(name.strip())
+            wf_status_lab._status = status
+            wf_status_lab.setText(f"Workflow: {status}")
+            save()  # persist
+
         audit_combo.currentIndexChanged.connect(load_audit)
         save_btn.clicked.connect(save)
+        submit_btn.clicked.connect(lambda: set_workflow("Submitted", "prepared"))
+        review_btn.clicked.connect(lambda: set_workflow("Reviewed", "reviewed"))
+        approve_btn.clicked.connect(lambda: set_workflow("Approved", "approved"))
         export_btn.clicked.connect(export_word)
         fill_combo()
         load_audit()
