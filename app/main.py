@@ -2796,51 +2796,258 @@ def add_noi_docx_attachments(document, rows):
 
 
 def generate_noi_docx(noi_id, path):
-    """Create a formal Notification of Incident report from the separate NOI register."""
+    """Professional one-page-oriented NOI: coloured label/value pairs, 2x2\" evidence cells, page border."""
+    from docx.shared import RGBColor, Twips
     row = db.fetchone("SELECT * FROM noi_register WHERE id=?", (noi_id,))
     if not row:
         raise ValueError("Notification of Incident record not found.")
     doc = Document()
-    add_docx_report_header(doc, "NOTIFICATION OF INCIDENT (NOI)", "NOI", row["number"])
-    add_docx_kv_table(doc, [
-        ("NOI Number", row["number"]), ("Document Number", f"{document_prefix()}-NOI"),
+    section = doc.sections[0]
+    # Portrait, tight margins to favour a single page without overlap
+    section.page_width = Inches(8.27)
+    section.page_height = Inches(11.69)
+    section.left_margin = Inches(0.55)
+    section.right_margin = Inches(0.55)
+    section.top_margin = Inches(0.5)
+    section.bottom_margin = Inches(0.5)
+    try:
+        add_docx_page_borders(doc, color="17365D", size="18", space="12")
+    except Exception:
+        logging.exception("NOI page borders")
+    try:
+        add_docx_report_header(doc, "NOTIFICATION OF INCIDENT (NOI)", "NOI", safe(row["number"]), normalize_logo=True)
+    except Exception:
+        add_docx_report_header(doc, "NOTIFICATION OF INCIDENT (NOI)", "NOI", safe(row["number"]))
+
+    # Centre title strip
+    tp = doc.add_paragraph()
+    tp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    tr = tp.add_run(f"NOI No.: {xml_safe(row['number'])}   |   Status: {xml_safe(row['status'])}")
+    tr.bold = True
+    tr.font.size = Pt(11)
+    try:
+        tr.font.color.rgb = RGBColor(0x17, 0x36, 0x5D)
+    except Exception:
+        pass
+
+    linked = "Not linked"
+    try:
+        if row["linked_incident_id"]:
+            inv = db.fetchone("SELECT number FROM incidents WHERE id=?", (row["linked_incident_id"],))
+            if inv:
+                linked = safe(inv["number"])
+    except Exception:
+        pass
+
+    pairs = [
+        ("NOI Number", row["number"]), ("Document No.", f"{document_prefix()}-NOI"),
         ("Report Date", row["report_date"]), ("Incident Date", row["incident_date"]),
         ("Time Happened", row["happened_time"]), ("Location", row["location"]),
         ("Project", row["project"]), ("Company", row["company"] or company_name()),
         ("Department", row["department"]), ("Activity", row["activity"]),
-        ("Incident Type", row["incident_type"]), ("Type of Injury / Harm", row["injury_type"]),
+        ("Incident Type", row["incident_type"]), ("Injury / Harm Type", row["injury_type"]),
         ("Person Involved", row["person_involved"]), ("Reported By", row["reported_by"]),
-        ("Designation", row["reported_by_designation"]),
-        ("Investigation Required", row["investigation_required"]),
-        ("NOI Status", row["status"]),
-        ("Prepared By", row["prepared_by"]), ("Reviewed By", row["reviewed_by"]), ("Approved By", row["approved_by"]),
-        ("Linked Investigation", (db.fetchone("SELECT number FROM incidents WHERE id=?", (row["linked_incident_id"],))["number"]
-                                  if row["linked_incident_id"] and db.fetchone("SELECT number FROM incidents WHERE id=?", (row["linked_incident_id"],)) else "Not linked")),
-    ])
+        ("Designation", row["reported_by_designation"]), ("Investigation Required", row["investigation_required"]),
+        ("Body Part(s) Injured", safe(row["body_parts_injured"]) if "body_parts_injured" in row.keys() else ""),
+        ("Linked Investigation", linked),
+    ]
+    # Two-column form: Label (coloured) | Value (white) | Label | Value
+    form = doc.add_table(rows=0, cols=4)
+    form.alignment = WD_TABLE_ALIGNMENT.CENTER
+    form.autofit = False
+    label_w, value_w = Inches(1.45), Inches(2.15)
+    navy = "17365D"
+    light = "E8F1FB"
+
+    def _style_label_cell(cell, text):
+        cell.text = xml_safe(text)
+        add_docx_cell_shading(cell, navy)
+        set_docx_cell_borders(cell,
+            top={"val": "single", "sz": 4, "color": "FFFFFF"},
+            bottom={"val": "single", "sz": 4, "color": "FFFFFF"},
+            left={"val": "single", "sz": 4, "color": "FFFFFF"},
+            right={"val": "single", "sz": 4, "color": "FFFFFF"})
+        for p in cell.paragraphs:
+            p.paragraph_format.space_before = Pt(1)
+            p.paragraph_format.space_after = Pt(1)
+            for run in p.runs:
+                run.bold = True
+                run.font.size = Pt(8)
+                try:
+                    run.font.color.rgb = RGBColor(255, 255, 255)
+                except Exception:
+                    pass
+        cell.width = label_w
+        cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+
+    def _style_value_cell(cell, text):
+        cell.text = xml_safe(text) or "—"
+        add_docx_cell_shading(cell, "FFFFFF")
+        set_docx_cell_borders(cell,
+            top={"val": "single", "sz": 6, "color": navy},
+            bottom={"val": "single", "sz": 6, "color": navy},
+            left={"val": "single", "sz": 6, "color": navy},
+            right={"val": "single", "sz": 6, "color": navy})
+        for p in cell.paragraphs:
+            p.paragraph_format.space_before = Pt(1)
+            p.paragraph_format.space_after = Pt(1)
+            for run in p.runs:
+                run.font.size = Pt(8)
+                try:
+                    run.font.color.rgb = RGBColor(0x10, 0x2A, 0x43)
+                except Exception:
+                    pass
+        cell.width = value_w
+        cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+
+    # filter empty optional pairs lightly
+    usable = [(a, b) for a, b in pairs if safe(a)]
+    for i in range(0, len(usable), 2):
+        cells = form.add_row().cells
+        _style_label_cell(cells[0], usable[i][0])
+        _style_value_cell(cells[1], usable[i][1])
+        if i + 1 < len(usable):
+            _style_label_cell(cells[2], usable[i + 1][0])
+            _style_value_cell(cells[3], usable[i + 1][1])
+        else:
+            _style_label_cell(cells[2], "")
+            _style_value_cell(cells[3], "")
+
+    # Description boxes (compact)
     for heading, value in [("Incident Description / What Happened", row["description"]),
                            ("Immediate Action Taken", row["immediate_action"])]:
-        if safe(value).strip():
-            doc.add_heading(heading, 2)
-            t = doc.add_table(rows=1, cols=1)
-            t.alignment = WD_TABLE_ALIGNMENT.CENTER
-            t.cell(0, 0).text = xml_safe(value)
-            style_docx_table(t, header=False, font_size=9)
-    # Include the actual NOI evidence in the exported report. Images are inserted
-    # directly; PDF pages are rendered into the report where PyMuPDF is available;
-    # text/CSV files are reproduced as readable appendix content. Other file types
-    # remain listed with their stored filename and type for traceability.
-    add_noi_docx_attachments(doc, attachment_rows("noi_attachments", noi_id))
-    doc.add_heading("Review and Authorization", 2)
+        if not safe(value).strip():
+            continue
+        hp = doc.add_paragraph()
+        hr = hp.add_run(heading)
+        hr.bold = True
+        hr.font.size = Pt(9)
+        try:
+            hr.font.color.rgb = RGBColor(0x17, 0x36, 0x5D)
+        except Exception:
+            pass
+        bt = doc.add_table(rows=1, cols=1)
+        bt.alignment = WD_TABLE_ALIGNMENT.CENTER
+        c = bt.cell(0, 0)
+        c.text = xml_safe(value)
+        add_docx_cell_shading(c, light)
+        set_docx_cell_borders(c,
+            top={"val": "single", "sz": 8, "color": navy},
+            bottom={"val": "single", "sz": 8, "color": navy},
+            left={"val": "single", "sz": 8, "color": navy},
+            right={"val": "single", "sz": 8, "color": navy})
+        for p in c.paragraphs:
+            for run in p.runs:
+                run.font.size = Pt(8)
+                try:
+                    run.font.color.rgb = RGBColor(0x10, 0x2A, 0x43)
+                except Exception:
+                    pass
+
+    # Evidence: 2\" x 2\" cells, two per row (left/right)
+    att_rows = attachment_rows("noi_attachments", noi_id) or []
+    if att_rows:
+        hp = doc.add_paragraph()
+        hr = hp.add_run("Supporting Evidence (2\" × 2\" cells)")
+        hr.bold = True
+        hr.font.size = Pt(9)
+        try:
+            hr.font.color.rgb = RGBColor(0x17, 0x36, 0x5D)
+        except Exception:
+            pass
+        image_exts = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".webp"}
+        items = []
+        for idx, ar in enumerate(att_rows, 1):
+            raw = safe(ar["file_path"])
+            pth = resolve_attachment_path(raw)
+            name = Path(str(raw).replace("\\", "/")).name or f"File {idx}"
+            remark = safe(ar["remark"]) if "remark" in ar.keys() else ""
+            stream = None
+            note = name
+            if remark:
+                note = f"{name}\n{remark}"
+            if pth and pth.suffix.lower() in image_exts:
+                try:
+                    stream = attachment_image_stream(str(pth))
+                except Exception:
+                    stream = None
+            items.append({"note": note, "stream": stream})
+        cell_size = Inches(2.0)
+        img_size = Inches(1.7)
+        for start in range(0, len(items), 2):
+            chunk = items[start:start + 2]
+            gt = doc.add_table(rows=1, cols=2)
+            gt.alignment = WD_TABLE_ALIGNMENT.CENTER
+            gt.autofit = False
+            for c in range(2):
+                cell = gt.rows[0].cells[c]
+                cell.width = cell_size
+                set_docx_cell_borders(cell,
+                    top={"val": "single", "sz": 8, "color": navy},
+                    bottom={"val": "single", "sz": 8, "color": navy},
+                    left={"val": "single", "sz": 8, "color": navy},
+                    right={"val": "single", "sz": 8, "color": navy})
+                add_docx_cell_shading(cell, "FFFFFF")
+                if c >= len(chunk):
+                    cell.text = ""
+                    continue
+                item = chunk[c]
+                p0 = cell.paragraphs[0]
+                p0.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                r0 = p0.add_run(item["note"][:80])
+                r0.font.size = Pt(7)
+                r0.bold = True
+                if item["stream"] is not None:
+                    try:
+                        item["stream"].seek(0)
+                        p_img = cell.add_paragraph()
+                        p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                        p_img.add_run().add_picture(item["stream"], width=img_size)
+                    except Exception:
+                        logging.exception("NOI evidence embed")
+    else:
+        p = doc.add_paragraph("No supporting attachments recorded.")
+        p.runs[0].font.size = Pt(8) if p.runs else None
+
+    # Authorization
+    hp = doc.add_paragraph()
+    hr = hp.add_run("Review and Authorization")
+    hr.bold = True
+    hr.font.size = Pt(9)
+    try:
+        hr.font.color.rgb = RGBColor(0x17, 0x36, 0x5D)
+    except Exception:
+        pass
     approvals = doc.add_table(rows=2, cols=3)
     approvals.alignment = WD_TABLE_ALIGNMENT.CENTER
     for i, (label, value) in enumerate([("Prepared By", row["prepared_by"]), ("Reviewed By", row["reviewed_by"]), ("Approved By", row["approved_by"])]):
         approvals.cell(0, i).text = label
+        add_docx_cell_shading(approvals.cell(0, i), navy)
+        for run in approvals.cell(0, i).paragraphs[0].runs:
+            run.bold = True
+            run.font.size = Pt(8)
+            try:
+                run.font.color.rgb = RGBColor(255, 255, 255)
+            except Exception:
+                pass
         approvals.cell(1, i).text = (safe(value) or "________________________") + "\nSignature: __________________\nDate: __________________"
-    style_docx_table(approvals, header=True, font_size=8)
+        for run in approvals.cell(1, i).paragraphs[0].runs:
+            run.font.size = Pt(8)
+        set_docx_cell_borders(approvals.cell(0, i),
+            top={"val": "single", "sz": 6, "color": navy}, bottom={"val": "single", "sz": 6, "color": navy},
+            left={"val": "single", "sz": 6, "color": navy}, right={"val": "single", "sz": 6, "color": navy})
+        set_docx_cell_borders(approvals.cell(1, i),
+            top={"val": "single", "sz": 6, "color": navy}, bottom={"val": "single", "sz": 6, "color": navy},
+            left={"val": "single", "sz": 6, "color": navy}, right={"val": "single", "sz": 6, "color": navy})
     footer = doc.sections[0].footer.paragraphs[0]
     footer.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    footer.text = ""
     footer.add_run(f"{company_name()} | Controlled HSE Record | {row['number']}").font.size = Pt(8)
-    doc.save(path)
+    try:
+        save_docx_validated(doc, path)
+    except Exception:
+        doc.save(path)
+
 
 
 def observation_export_rows(record_ids=None):
@@ -4167,7 +4374,7 @@ AUD_REGISTER_HEADERS = AUD_CHECKLIST_HEADERS + ["CAPA No.", "Routed To"]
 # Export-only headers: hide CAPA routing columns from printed reports (DB/capa link unchanged)
 AUD_EXPORT_HEADERS = [
     "Audit No.", "Audit Finding No.", "Auditor Name", "Clause S.No", "Sub Clause",
-    "Checklist Pts", "Evidence", "Corrective Action", "Responsible", "Target Date", "Status"
+    "Checklist Pts", "Evidence", "Evidence Image", "Corrective Action", "Responsible", "Target Date", "Status"
 ]
 
 _AUD_LIBRARY_CACHE = {}
@@ -4826,10 +5033,27 @@ def aud_export_table(audit_id):
     for f in aud_findings(audit_id):
         if not (safe(f["evidence"]).strip() or safe(f["corrective_action"]).strip()):
             continue
+        # Collect first image path for in-cell embed (Word); text exports show filename
+        img_name = ""
+        try:
+            for att in aud_finding_attachments(int(f["id"])):
+                p = Path(safe(att["file_path"]))
+                if p.exists() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff"}:
+                    img_name = str(p)
+                    break
+            if not img_name:
+                ev = safe(f["evidence"])
+                for part in re.split(r"[;\n]+", ev):
+                    part = part.strip()
+                    if part and Path(part).exists() and Path(part).suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}:
+                        img_name = part
+                        break
+        except Exception:
+            img_name = ""
         rows.append([
             safe(audit["number"]), safe(f["finding_no"]), safe(f["auditor_name"]), safe(f["clause_sno"]),
-            safe(f["sub_clause"]), safe(f["checklist_pts"]), safe(f["evidence"]), safe(f["corrective_action"]),
-            safe(f["responsible"]), safe(f["target_date"]), safe(f["status"]),
+            safe(f["sub_clause"]), safe(f["checklist_pts"]), safe(f["evidence"]), img_name,
+            safe(f["corrective_action"]), safe(f["responsible"]), safe(f["target_date"]), safe(f["status"]),
         ])
     return AUD_EXPORT_HEADERS, rows
 
@@ -4931,12 +5155,14 @@ def aud_export_excel(audit_id, path):
         cell.border = border
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
     ws.row_dimensions[header_row].height = 30
+    img_idx = headers.index("Evidence Image") if "Evidence Image" in headers else -1
     for ri, row in enumerate(rows, header_row + 1):
         for c, val in enumerate(row, 1):
-            cell = ws.cell(row=ri, column=c, value=xml_safe(val))
+            display = Path(str(val)).name if (img_idx >= 0 and c - 1 == img_idx and val) else val
+            cell = ws.cell(row=ri, column=c, value=xml_safe(display))
             cell.border = border
             cell.alignment = Alignment(wrap_text=True, vertical="top")
-    widths = [18, 22, 16, 10, 14, 36, 28, 30, 16, 12, 12]
+    widths = [16, 18, 14, 10, 12, 28, 22, 18, 22, 14, 12, 12]
     from openpyxl.utils import get_column_letter
     for c, wd in enumerate(widths, 1):
         ws.column_dimensions[get_column_letter(c)].width = wd
@@ -5009,14 +5235,37 @@ def aud_export_word(audit_id, path):
     if not rows:
         cells = table.add_row().cells
         cells[0].text = "No audit findings have been recorded for this audit."
+    img_col = headers.index("Evidence Image") if "Evidence Image" in headers else -1
     for row in rows:
         cells = table.add_row().cells
         for i, val in enumerate(row):
-            if i < len(cells):
-                cells[i].text = xml_safe(val)
+            if i >= len(cells):
+                break
+            if i == img_col and val and Path(str(val)).is_file():
+                cells[i].text = ""
+                try:
+                    stream = None
+                    try:
+                        stream = attachment_image_stream(str(val))
+                    except Exception:
+                        stream = None
+                    p = cells[i].paragraphs[0]
+                    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    if stream is not None:
+                        stream.seek(0)
+                        p.add_run().add_picture(stream, width=Inches(1.5))
+                    else:
+                        p.add_run().add_picture(str(val), width=Inches(1.5))
+                except Exception:
+                    cells[i].text = Path(str(val)).name
+            else:
+                # Don't dump full absolute paths into evidence image column
+                if i == img_col:
+                    cells[i].text = Path(str(val)).name if val else "—"
+                else:
+                    cells[i].text = xml_safe(val)
     style_docx_table(table, header=True, font_size=7)
-    # Safe column widths — never index past available cells/headers.
-    widths = [0.95, 1.1, 0.75, 0.5, 0.7, 1.7, 1.2, 1.3, 0.85, 0.75, 0.65]
+    widths = [0.85, 0.95, 0.7, 0.45, 0.6, 1.2, 1.0, 1.55, 1.0, 0.7, 0.65, 0.55]
     for row in table.rows:
         for i, cell in enumerate(row.cells):
             if i < len(widths):
@@ -5029,77 +5278,7 @@ def aud_export_word(audit_id, path):
     sr.bold = True
     sr.font.size = Pt(9)
 
-    # Embed actual evidence images (not only file names) after the findings table.
-    document.add_heading("Evidence / Attachments (embedded)", level=2)
-    findings = aud_findings(audit_id)
-    image_ext = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".webp"}
-    embedded_any = False
-    for f in findings:
-        # Paths may appear in the evidence text and/or finding attachment table.
-        paths = []
-        ev = safe(f["evidence"]) if "evidence" in f.keys() else ""
-        for part in re.split(r"[;\n]+", ev):
-            part = part.strip()
-            if part and Path(part).exists() and Path(part).suffix.lower() in image_ext:
-                paths.append(part)
-        try:
-            for att in aud_finding_attachments(int(f["id"])):
-                p = Path(safe(att["file_path"]))
-                if p.exists() and p.suffix.lower() in image_ext:
-                    paths.append(str(p))
-        except Exception:
-            pass
-        # Also audit-level attachments linked to this finding if any.
-        try:
-            for att in db.fetchall(
-                "SELECT file_path FROM audit_attachments WHERE audit_id=? AND (finding_id=? OR finding_id IS NULL)",
-                (audit_id, f["id"])
-            ):
-                p = Path(safe(att["file_path"]))
-                if p.exists() and p.suffix.lower() in image_ext:
-                    paths.append(str(p))
-        except Exception:
-            pass
-        # Unique preserve order
-        seen = set()
-        uniq = []
-        for p in paths:
-            key = str(Path(p).resolve()) if Path(p).exists() else p
-            if key not in seen:
-                seen.add(key)
-                uniq.append(p)
-        if not uniq:
-            continue
-        embedded_any = True
-        document.add_paragraph(
-            f"Finding {xml_safe(f['finding_no'])}: {xml_safe(safe(f['observation_text']) or safe(f['checklist_pts']) or '')[:120]}"
-        )
-        # Embed in pairs (2 per row style via sequential 3.2" images)
-        for p in uniq:
-            try:
-                stream = None
-                try:
-                    stream = attachment_image_stream(str(p))
-                except Exception:
-                    stream = None
-                pp = document.add_paragraph()
-                pp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                if stream is not None:
-                    stream.seek(0)
-                    pp.add_run().add_picture(stream, width=Inches(3.2))
-                else:
-                    pp.add_run().add_picture(str(p), width=Inches(3.2))
-                cap = document.add_paragraph(Path(p).name)
-                cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                for run in cap.runs:
-                    run.font.size = Pt(8)
-            except Exception:
-                logging.exception("Could not embed audit evidence image %s", p)
-                document.add_paragraph(f"(Could not embed: {Path(p).name})")
-                document.add_paragraph(f"(Could not embed image: {Path(p).name})")
-    if not embedded_any:
-        document.add_paragraph("No image evidence was available to embed for this audit.")
-
+    # Evidence images are embedded inside the findings table (Evidence Image column).
     add_docx_signatures(document)
     add_docx_footer(document)
     save_docx_validated(document, path)
@@ -5150,11 +5329,17 @@ def aud_export_pdf(audit_id, path):
     story.append(Spacer(1, 6))
     wrapped_headers = [Paragraph(f"<b>{pdf_text(h)}</b>", styles["BodyText"]) for h in headers]
     data = [wrapped_headers]
+    img_idx = headers.index("Evidence Image") if "Evidence Image" in list(headers) else -1
     for row in rows:
-        data.append([Paragraph(pdf_text(value), styles["BodyText"]) for value in row])
+        cells_out = []
+        for ci, value in enumerate(row):
+            if ci == img_idx and value:
+                value = Path(str(value)).name
+            cells_out.append(Paragraph(pdf_text(value), styles["BodyText"]))
+        data.append(cells_out)
     if len(data) == 1:
         data.append([Paragraph("No checklist findings have been saved.", styles["BodyText"])] + [""] * (len(headers)-1))
-    widths = [72, 82, 55, 40, 58, 130, 100, 110, 65, 55, 55]
+    widths = [60, 70, 48, 36, 48, 90, 80, 70, 80, 55, 48, 45]
     table = Table(data, colWidths=widths, repeatRows=1, hAlign="LEFT")
     table.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#17365D")),
@@ -5237,15 +5422,6 @@ def aud_export_notification_word(audit_id, path):
         rev = safe(note["revision"]) if "revision" in note.keys() and safe(note["revision"]) else "00"
     except Exception:
         rev = "00"
-    meta = document.add_paragraph()
-    meta.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    mr = meta.add_run(
-        f"Document No.: {xml_safe(note['doc_number'])}    |    "
-        f"Revision: {xml_safe(rev)}    |    "
-        f"Date: {xml_safe(safe(note['updated_at'])[:10] or safe(note['created_at'])[:10] or date.today().strftime('%Y-%m-%d'))}"
-    )
-    mr.bold = True
-    mr.font.size = Pt(10)
     document.add_paragraph()
     audit_date = safe(note["audit_date"]) or safe(audit["audit_date"])
     pairs = [
@@ -12380,8 +12556,8 @@ class MainWindow(QMainWindow):
                 title = f"Audits Conducted ({len(audits)})"
                 # Show audits in dialog then allow open register
                 dlg = QDialog(self); dlg.setWindowTitle(title)
-                try: fit_dialog_to_desktop(dlg, 0.85, 0.8)
-                except Exception: dlg.resize(900, 600)
+                try: fit_dialog_to_desktop(dlg, 0.92, 0.90)
+                except Exception: dlg.resize(1100, 720)
                 v = QVBoxLayout(dlg)
                 v.addWidget(QLabel(f"<b>{title}</b> — double-click to open Audit Register"))
                 t = self._aud_table(["Audit Number", "Type", "Date", "Location", "Status"])
@@ -12420,8 +12596,8 @@ class MainWindow(QMainWindow):
                 title = f"Findings Pending in CAPA ({len(findings)})"
 
             dlg = QDialog(self); dlg.setWindowTitle(title)
-            try: fit_dialog_to_desktop(dlg, 0.9, 0.85)
-            except Exception: dlg.resize(1000, 650)
+            try: fit_dialog_to_desktop(dlg, 0.94, 0.92)
+            except Exception: dlg.resize(1200, 780)
             v = QVBoxLayout(dlg)
             v.addWidget(QLabel(f"<b>{title}</b> — related audit findings. Export Word / PDF / Excel available."))
             t = self._aud_table(["Audit No.", "Finding No.", "Observation / Evidence", "Corrective Action", "Status", "Responsible", "Target"])
