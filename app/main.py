@@ -5073,10 +5073,21 @@ def aud_register_table(audit_id):
     audit = aud_get(audit_id)
     rows = []
     for f in aud_findings(audit_id):
-        if not (safe(f["evidence"]).strip() or safe(f["corrective_action"]).strip()):
+        obs = ""
+        try:
+            obs = safe(f["observation_text"]) if "observation_text" in f.keys() else ""
+        except Exception:
+            obs = ""
+        evid = safe(f["evidence"])
+        # Prefer full observation text; keep evidence notes after it when both exist
+        if obs and evid and evid not in obs:
+            evid_display = (obs + "\n" + evid).strip()
+        else:
+            evid_display = obs or evid
+        if not (evid_display.strip() or safe(f["corrective_action"]).strip() or safe(f["checklist_pts"]).strip()):
             continue
         rows.append([safe(audit["number"]), safe(f["finding_no"]), safe(f["auditor_name"]), safe(f["clause_sno"]),
-                     safe(f["sub_clause"]), safe(f["checklist_pts"]), safe(f["evidence"]), safe(f["corrective_action"]),
+                     safe(f["sub_clause"]), safe(f["checklist_pts"]), evid_display, safe(f["corrective_action"]),
                      safe(f["responsible"]), safe(f["target_date"]), safe(f["capa_required"]), safe(f["status"]),
                      safe(f["capa_number"]), safe(f["route_stage"])])
     return AUD_REGISTER_HEADERS, rows
@@ -5088,7 +5099,17 @@ def aud_export_table(audit_id):
     audit = aud_get(audit_id)
     rows = []
     for f in aud_findings(audit_id):
-        if not (safe(f["evidence"]).strip() or safe(f["corrective_action"]).strip()):
+        obs = ""
+        try:
+            obs = safe(f["observation_text"]) if "observation_text" in f.keys() else ""
+        except Exception:
+            obs = ""
+        evid = safe(f["evidence"])
+        if obs and evid and evid not in obs:
+            evid_display = (obs + "\n" + evid).strip()
+        else:
+            evid_display = obs or evid
+        if not (evid_display.strip() or safe(f["corrective_action"]).strip() or safe(f["checklist_pts"]).strip()):
             continue
         # Collect first image path for in-cell embed (Word); text exports show filename
         img_name = ""
@@ -5099,8 +5120,7 @@ def aud_export_table(audit_id):
                     img_name = str(p)
                     break
             if not img_name:
-                ev = safe(f["evidence"])
-                for part in re.split(r"[;\n]+", ev):
+                for part in re.split(r"[;\n]+", evid):
                     part = part.strip()
                     if part and Path(part).exists() and Path(part).suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}:
                         img_name = part
@@ -5109,7 +5129,7 @@ def aud_export_table(audit_id):
             img_name = ""
         rows.append([
             safe(audit["number"]), safe(f["finding_no"]), safe(f["auditor_name"]), safe(f["clause_sno"]),
-            safe(f["sub_clause"]), safe(f["checklist_pts"]), safe(f["evidence"]), img_name,
+            safe(f["sub_clause"]), safe(f["checklist_pts"]), evid_display, img_name,
             safe(f["corrective_action"]), safe(f["responsible"]), safe(f["target_date"]), safe(f["status"]),
         ])
     return AUD_EXPORT_HEADERS, rows
@@ -5249,6 +5269,15 @@ def aud_export_word(audit_id, path):
         add_docx_page_borders(document, color="17365D", size="24", space="18")
     except Exception:
         logging.exception("audit word page borders")
+    # Keep content inside page margins (landscape usable ~10.2")
+    try:
+        sec = document.sections[0]
+        sec.left_margin = Inches(0.55)
+        sec.right_margin = Inches(0.55)
+        sec.top_margin = Inches(0.5)
+        sec.bottom_margin = Inches(0.5)
+    except Exception:
+        pass
     add_docx_report_header(document, "AUDIT REGISTER", "AUD", safe(audit["number"]))
     p = document.add_paragraph()
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -5265,6 +5294,7 @@ def aud_export_word(audit_id, path):
         info.append(("", ""))
     t = document.add_table(rows=0, cols=4)
     t.style = "Table Grid"
+    t.alignment = WD_TABLE_ALIGNMENT.CENTER
     t.autofit = False
     for i in range(0, len(info), 2):
         cells = t.add_row().cells
@@ -5280,7 +5310,7 @@ def aud_export_word(audit_id, path):
             add_docx_cell_shading(lc, "DCE6F1")
             for run in lc.paragraphs[0].runs:
                 run.bold = True
-            for cell, wd in ((lc, 1.3), (vc, 3.8)):
+            for cell, wd in ((lc, 1.2), (vc, 3.6)):
                 cell.width = Inches(wd)
                 for para in cell.paragraphs:
                     for run in para.runs:
@@ -5322,7 +5352,9 @@ def aud_export_word(audit_id, path):
                 else:
                     cells[i].text = xml_safe(val)
     style_docx_table(table, header=True, font_size=7)
-    widths = [0.85, 0.95, 0.7, 0.45, 0.6, 1.2, 1.0, 1.55, 1.0, 0.7, 0.65, 0.55]
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    # Sum ≈ 9.6" so the grid stays inside landscape margins + page border
+    widths = [0.75, 0.85, 0.65, 0.42, 0.55, 1.05, 0.95, 1.35, 0.95, 0.65, 0.60, 0.55]
     for row in table.rows:
         for i, cell in enumerate(row.cells):
             if i < len(widths):
@@ -12613,8 +12645,15 @@ class MainWindow(QMainWindow):
                 title = f"Audits Conducted ({len(audits)})"
                 # Show audits in dialog then allow open register
                 dlg = QDialog(self); dlg.setWindowTitle(title)
-                try: fit_dialog_to_desktop(dlg, 0.92, 0.90)
-                except Exception: dlg.resize(1100, 720)
+                try:
+                    fit_dialog_to_desktop(dlg, 0.85, 0.82)
+                    screen = QApplication.primaryScreen()
+                    if screen:
+                        a = screen.availableGeometry()
+                        dlg.resize(min(int(a.width()*0.82), a.width()-30), min(int(a.height()*0.80), a.height()-30))
+                        fit_dialog_to_desktop(dlg, 0.85, 0.82)
+                except Exception:
+                    dlg.resize(1100, 720)
                 v = QVBoxLayout(dlg)
                 v.addWidget(QLabel(f"<b>{title}</b> — double-click to open Audit Register"))
                 t = self._aud_table(["Audit Number", "Type", "Date", "Location", "Status"])
@@ -12653,8 +12692,15 @@ class MainWindow(QMainWindow):
                 title = f"Findings Pending in CAPA ({len(findings)})"
 
             dlg = QDialog(self); dlg.setWindowTitle(title)
-            try: fit_dialog_to_desktop(dlg, 0.94, 0.92)
-            except Exception: dlg.resize(1200, 780)
+            try:
+                fit_dialog_to_desktop(dlg, 0.88, 0.85)
+                screen = QApplication.primaryScreen()
+                if screen:
+                    a = screen.availableGeometry()
+                    dlg.resize(min(int(a.width()*0.85), a.width()-30), min(int(a.height()*0.82), a.height()-30))
+                    fit_dialog_to_desktop(dlg, 0.88, 0.85)
+            except Exception:
+                dlg.resize(1200, 780)
             v = QVBoxLayout(dlg)
             v.addWidget(QLabel(f"<b>{title}</b> — related audit findings. Export Word / PDF / Excel available."))
             t = self._aud_table(["Audit No.", "Finding No.", "Observation / Evidence", "Corrective Action", "Status", "Responsible", "Target"])
@@ -12764,27 +12810,76 @@ class MainWindow(QMainWindow):
         d.setWindowTitle(f"Audit Register — {safe(audit['number'])}")
         d.setWindowFlags(d.windowFlags() | Qt.WindowType.WindowMinMaxButtonsHint | Qt.WindowType.WindowCloseButtonHint)
         d.setSizeGripEnabled(True)
-        d.resize(1200, 720)
-        d.setMinimumSize(720, 480)
+        d.setMinimumSize(800, 560)
+        # Target ~75–90% of available screen; clamp so it never goes off-screen
         try:
-            fit_dialog_to_desktop(d, 0.94, 0.90)
+            screen = QApplication.primaryScreen()
+            if screen:
+                area = screen.availableGeometry()
+                target_w = max(int(area.width() * 0.78), min(1200, area.width() - 40))
+                target_h = max(int(area.height() * 0.78), min(720, area.height() - 40))
+                d.resize(min(target_w, area.width() - 24), min(target_h, area.height() - 24))
+            else:
+                d.resize(1200, 720)
+            fit_dialog_to_desktop(d, 0.90, 0.88)
         except Exception:
-            pass
-        lay = QVBoxLayout(d)
-        lay.setContentsMargins(10, 10, 10, 10)
+            d.resize(1100, 700)
+
+        root = QVBoxLayout(d)
+        root.setContentsMargins(10, 10, 10, 8)
+        root.setSpacing(6)
+
         title = QLabel(f"AUDIT REGISTER — {safe(audit['number'])}")
-        title.setStyleSheet("font-size:22px;font-weight:bold;color:#17365D;")
-        lay.addWidget(title)
+        title.setStyleSheet("font-size:20px;font-weight:bold;color:#17365D;")
+        root.addWidget(title)
+
         info = QLabel()
         info.setTextFormat(Qt.TextFormat.RichText)
         info.setWordWrap(True)
-        lay.addWidget(info)
+        root.addWidget(info)
         summary = QLabel()
         summary.setStyleSheet("font-weight:bold;")
-        lay.addWidget(summary)
+        root.addWidget(summary)
+
+        # Main table + detail/preview panel (observation text + evidence image)
+        split = QSplitter(Qt.Orientation.Vertical)
         table = self._aud_table(AUD_REGISTER_HEADERS)
         self._aud_readonly(table)
-        lay.addWidget(table, 1)
+        table.setWordWrap(True)
+        table.verticalHeader().setDefaultSectionSize(48)
+        split.addWidget(table)
+
+        detail = QWidget()
+        detail_lay = QHBoxLayout(detail)
+        detail_lay.setContentsMargins(4, 4, 4, 4)
+        obs_box = QGroupBox("Selected finding — full observation / evidence detail")
+        obs_lay = QVBoxLayout(obs_box)
+        obs_text = QTextEdit()
+        obs_text.setReadOnly(True)
+        obs_text.setMinimumHeight(120)
+        obs_text.setStyleSheet("background:#FFFFFF;color:#102A43;border:1px solid #94a3b8;")
+        obs_lay.addWidget(obs_text)
+        detail_lay.addWidget(obs_box, 3)
+
+        prev_box = QGroupBox("Evidence preview")
+        prev_lay = QVBoxLayout(prev_box)
+        evidence_preview = QLabel("Select a finding row to preview attached evidence")
+        evidence_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        evidence_preview.setMinimumHeight(140)
+        evidence_preview.setMinimumWidth(220)
+        evidence_preview.setStyleSheet("background:#FFFFFF;border:1px solid #94a3b8;border-radius:4px;")
+        prev_lay.addWidget(evidence_preview)
+        open_file_btn = QPushButton("Open evidence file")
+        open_file_btn.setEnabled(False)
+        prev_lay.addWidget(open_file_btn)
+        detail_lay.addWidget(prev_box, 2)
+        split.addWidget(detail)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 2)
+        split.setSizes([420, 220])
+        root.addWidget(split, 1)
+
+        # Footer buttons always visible (outside scroll)
         btns = QHBoxLayout()
         excel_btn = QPushButton("Export Excel")
         word_btn = QPushButton("Export Word")
@@ -12793,6 +12888,7 @@ class MainWindow(QMainWindow):
         close_btn = QPushButton("Close")
         for b in (excel_btn, word_btn, pdf_btn, edit_btn, close_btn):
             b.setMinimumHeight(36)
+            b.setMinimumWidth(120)
         edit_btn.setStyleSheet("font-weight:bold;background:#17365D;color:white;")
         edit_btn.setToolTip("Open this audit in the Audit tab so findings can be edited and re-saved.")
         btns.addWidget(excel_btn)
@@ -12801,8 +12897,85 @@ class MainWindow(QMainWindow):
         btns.addStretch(1)
         btns.addWidget(edit_btn)
         btns.addWidget(close_btn)
-        lay.addLayout(btns)
-        widths = [150, 170, 110, 80, 110, 260, 190, 210, 110, 95, 60, 90, 130, 160]
+        root.addLayout(btns)
+
+        # Wider columns for observation/evidence detail
+        widths = [120, 130, 100, 70, 90, 160, 280, 180, 100, 90, 55, 80, 100, 120]
+        state = {"finding_ids": [], "evidence_path": ""}
+
+        def _finding_id_for_row(ri):
+            ids = state.get("finding_ids") or []
+            if 0 <= ri < len(ids):
+                return ids[ri]
+            return None
+
+        def _preview_row(ri, _ci=None):
+            fid = _finding_id_for_row(ri)
+            obs_text.setPlainText("")
+            evidence_preview.setPixmap(QPixmap())
+            evidence_preview.setText("No evidence image for this finding")
+            open_file_btn.setEnabled(False)
+            state["evidence_path"] = ""
+            if not fid:
+                return
+            f = db.fetchone("SELECT * FROM aud_findings WHERE id=?", (fid,))
+            if not f:
+                return
+            obs = ""
+            try:
+                obs = safe(f["observation_text"]) if "observation_text" in f.keys() else ""
+            except Exception:
+                obs = ""
+            evid = safe(f["evidence"])
+            checklist = safe(f["checklist_pts"])
+            ca = safe(f["corrective_action"])
+            blocks = []
+            if obs:
+                blocks.append("OBSERVATION:\n" + obs)
+            if checklist:
+                blocks.append("CHECKLIST / CLAUSE POINTS:\n" + checklist)
+            if evid:
+                blocks.append("EVIDENCE NOTES:\n" + evid)
+            if ca:
+                blocks.append("CORRECTIVE ACTION:\n" + ca)
+            blocks.append(
+                f"Responsible: {safe(f['responsible']) or '—'}   |   Target: {safe(f['target_date']) or '—'}   |   "
+                f"Status: {safe(f['status']) or '—'}   |   Close-out: {safe(f['closeout_status']) if 'closeout_status' in f.keys() else '—'}"
+            )
+            obs_text.setPlainText("\n\n".join(blocks) if blocks else "No detailed observation text recorded.")
+            # first image attachment
+            img_path = ""
+            try:
+                for att in aud_finding_attachments(int(fid)):
+                    p = Path(safe(att["file_path"]))
+                    if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff"}:
+                        img_path = str(p)
+                        break
+                if not img_path:
+                    for att in aud_finding_attachments(int(fid)):
+                        p = Path(safe(att["file_path"]))
+                        if p.is_file():
+                            img_path = str(p)
+                            break
+            except Exception:
+                img_path = ""
+            if img_path:
+                state["evidence_path"] = img_path
+                open_file_btn.setEnabled(True)
+                p = Path(img_path)
+                if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}:
+                    pix = QPixmap(img_path)
+                    if not pix.isNull():
+                        evidence_preview.setPixmap(
+                            pix.scaled(360, 160, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                        )
+                        evidence_preview.setText("")
+                    else:
+                        evidence_preview.setText(p.name + "\n(could not render)")
+                else:
+                    evidence_preview.setText(p.name + "\n(non-image — use Open)")
+            else:
+                evidence_preview.setText("No attachment on this finding")
 
         def load():
             aud_sync_capa_stages(audit_id)
@@ -12813,23 +12986,48 @@ class MainWindow(QMainWindow):
                 f"<td><b>Audit Type:</b> {safe(a['audit_type'])}</td><td><b>Date:</b> {safe(a['audit_date'])}</td>"
                 f"<td><b>Location:</b> {safe(a['location'])}</td><td><b>Auditor:</b> {safe(a['auditor'])}</td>"
                 f"<td><b>Auditee:</b> {safe(a['auditee']) or '—'}</td><td><b>Status:</b> {safe(a['status'])}</td></tr>"
-                f"<tr><td colspan='6'><b>Procedures:</b> {procs} &nbsp; <b>ISO Standard:</b> {safe(a['standard']) or '—'}</td></tr></table>")
+                f"<tr><td colspan='6'><b>Procedures:</b> {procs} &nbsp; <b>ISO Standard:</b> {safe(a['standard']) or '—'}</td></tr></table>"
+            )
             headers, rows = aud_register_table(audit_id)
-            closed = sum(1 for r in rows if r[11] == "Closed")
+            # Parallel finding ids for row selection / preview
+            fids = []
+            for f in aud_findings(audit_id):
+                obs = ""
+                try:
+                    obs = safe(f["observation_text"]) if "observation_text" in f.keys() else ""
+                except Exception:
+                    obs = ""
+                if not (safe(f["evidence"]).strip() or safe(f["corrective_action"]).strip() or obs.strip() or safe(f["checklist_pts"]).strip()):
+                    continue
+                fids.append(int(f["id"]))
+            state["finding_ids"] = fids
+            closed = sum(1 for r in rows if len(r) > 11 and safe(r[11]) == "Closed")
             total = len(rows)
             open_count = total - closed
             open_pct = (open_count * 100.0 / total) if total else 0.0
             closed_pct = (closed * 100.0 / total) if total else 0.0
-            summary.setText(f"Total findings: {total}   |   Open: {open_count} ({open_pct:.1f}%)   |   "
-                            f"Closed: {closed} ({closed_pct:.1f}%)   |   CAPA routed: {sum(1 for r in rows if r[10] == 'Yes')}")
+            summary.setText(
+                f"Total findings: {total}   |   Open: {open_count} ({open_pct:.1f}%)   |   "
+                f"Closed: {closed} ({closed_pct:.1f}%)   |   CAPA routed: {sum(1 for r in rows if len(r) > 10 and safe(r[10]) == 'Yes')}"
+            )
             table.setRowCount(len(rows))
             for ri, row in enumerate(rows):
                 for ci, val in enumerate(row):
-                    table.setItem(ri, ci, self._aud_item(val))
+                    table.setItem(ri, ci, self._aud_item(val, fids[ri] if ri < len(fids) else None))
             for ci, wd in enumerate(widths):
-                table.setColumnWidth(ci, wd)
+                if ci < table.columnCount():
+                    table.setColumnWidth(ci, wd)
+            # stretch evidence + corrective columns
+            try:
+                table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+                table.horizontalHeader().setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
+            except Exception:
+                pass
             table.resizeRowsToContents()
             edit_btn.setEnabled(safe(a["status"]) in ("Submitted", "In Progress", "Completed", "Scheduled"))
+            if table.rowCount():
+                table.selectRow(0)
+                _preview_row(0)
 
         def export_excel():
             path, _ = QFileDialog.getSaveFileName(d, "Export Audit Register (Excel)",
@@ -12874,20 +13072,12 @@ class MainWindow(QMainWindow):
                 self.show_export_success(path)
             except Exception as exc:
                 logging.exception("Audit PDF export failed")
-                QMessageBox.critical(d, "Export Failed", f"Unable to create the PDF report.\\n\\n{exc}")
+                QMessageBox.critical(d, "Export Failed", f"Unable to create the PDF report.\n\n{exc}")
 
         def edit_submitted():
             d.accept()
-            # Open the Audit conduct tab with this audit selected for editing.
-            try:
-                if "open_checklist" in (getattr(self, "_aud_ctx", {}) or {}):
-                    pass
-            except Exception:
-                pass
-            # Prefer live context from the current Audit Management tabs if available.
             parent_tabs = None
             for w in self.findChildren(QTabWidget):
-                # Audit Management tab widget has 8+ tabs including "Audit"
                 try:
                     labels = [w.tabText(i) for i in range(w.count())]
                     if "Audit" in labels and "Schedule Audit" in labels:
@@ -12900,7 +13090,6 @@ class MainWindow(QMainWindow):
                     if parent_tabs.tabText(i) == "Audit":
                         parent_tabs.setCurrentIndex(i)
                         break
-            # Call open_checklist via stored ctx on MainWindow if set
             ctx = getattr(self, "_last_audit_ctx", None)
             if ctx and callable(ctx.get("open_checklist")):
                 ctx["open_checklist"](audit_id)
@@ -12912,15 +13101,28 @@ class MainWindow(QMainWindow):
                     "Open the Audit tab and select this audit from the list to continue editing."
                 )
 
+        def open_evidence_file():
+            p = state.get("evidence_path") or ""
+            if p and Path(p).is_file():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(p).resolve())))
+
+        table.itemSelectionChanged.connect(lambda: _preview_row(table.currentRow()) if table.currentRow() >= 0 else None)
+        table.cellClicked.connect(lambda r, c: _preview_row(r))
+        open_file_btn.clicked.connect(open_evidence_file)
         excel_btn.clicked.connect(export_excel)
         word_btn.clicked.connect(export_word)
         pdf_btn.clicked.connect(export_pdf)
         edit_btn.clicked.connect(edit_submitted)
         close_btn.clicked.connect(d.accept)
         load()
+        try:
+            fit_dialog_to_desktop(d, 0.90, 0.88)
+        except Exception:
+            pass
         d.exec()
         if on_change:
             on_change()
+
 
     # ============================================================
     # TAB 2 - AUDIT SCHEDULING
@@ -13798,7 +14000,7 @@ class MainWindow(QMainWindow):
         return self._aud_build_findings_register(ctx)
 
     def _aud_closeout_dialog(self, finding_id, on_change=None):
-        """Scrollable close-out workspace: details + evidence + submit / senior approve."""
+        """Close-out workspace aligned with Observation close-out: details, evidence cards, submit/review/approve."""
         f = db.fetchone(
             """SELECT f.*, a.number AS audit_number, a.audit_type, a.audit_date, a.location,
                       a.auditor AS audit_auditor, a.auditee
@@ -13811,10 +14013,22 @@ class MainWindow(QMainWindow):
         d = QDialog(self)
         d.setWindowTitle(f"Close-out — {safe(f['finding_no'])} / {safe(f['audit_number'])}")
         d.setWindowFlags(d.windowFlags() | Qt.WindowType.WindowMinMaxButtonsHint | Qt.WindowType.WindowCloseButtonHint)
-        d.resize(980, 760)
+        d.setSizeGripEnabled(True)
         d.setMinimumSize(720, 520)
+        try:
+            screen = QApplication.primaryScreen()
+            if screen:
+                area = screen.availableGeometry()
+                d.resize(min(int(area.width() * 0.80), area.width() - 30),
+                         min(int(area.height() * 0.85), area.height() - 30))
+            else:
+                d.resize(1040, 780)
+            fit_dialog_to_desktop(d, 0.88, 0.86)
+        except Exception:
+            d.resize(1000, 740)
         root = QVBoxLayout(d)
-        scroll = QScrollArea(); scroll.setWidgetResizable(True)
+        root.setContentsMargins(10, 10, 10, 8)
+        scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QFrame.Shape.NoFrame)
         body = QWidget(); lay = QVBoxLayout(body)
 
         title = QLabel(f"AUDIT FINDING CLOSE-OUT — {safe(f['finding_no'])}")
