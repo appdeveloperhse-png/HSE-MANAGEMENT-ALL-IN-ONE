@@ -4431,7 +4431,7 @@ AUD_REGISTER_HEADERS = AUD_CHECKLIST_HEADERS + ["CAPA No.", "Routed To"]
 # Export-only headers: hide CAPA routing columns from printed reports (DB/capa link unchanged)
 AUD_EXPORT_HEADERS = [
     "Audit No.", "Audit Finding No.", "Auditor Name", "Clause S.No", "Sub Clause",
-    "Checklist Pts", "Evidence", "Evidence Image", "Corrective Action", "Responsible", "Target Date", "Status"
+    "Checklist Pts", "Observation / Finding", "Evidence", "Corrective Action", "Responsible", "Target Date", "Status"
 ]
 
 _AUD_LIBRARY_CACHE = {}
@@ -5127,6 +5127,7 @@ def aud_export_table(audit_id):
                         break
         except Exception:
             img_name = ""
+        # Observation text for report; img path used only for embedding (not shown as address)
         rows.append([
             safe(audit["number"]), safe(f["finding_no"]), safe(f["auditor_name"]), safe(f["clause_sno"]),
             safe(f["sub_clause"]), safe(f["checklist_pts"]), evid_display, img_name,
@@ -5232,10 +5233,13 @@ def aud_export_excel(audit_id, path):
         cell.border = border
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
     ws.row_dimensions[header_row].height = 30
-    img_idx = headers.index("Evidence Image") if "Evidence Image" in headers else -1
+    img_idx = headers.index("Evidence") if "Evidence" in headers else -1
     for ri, row in enumerate(rows, header_row + 1):
         for c, val in enumerate(row, 1):
-            display = Path(str(val)).name if (img_idx >= 0 and c - 1 == img_idx and val) else val
+            if img_idx >= 0 and c - 1 == img_idx:
+                display = "Image attached" if val else "—"
+            else:
+                display = val
             cell = ws.cell(row=ri, column=c, value=xml_safe(display))
             cell.border = border
             cell.alignment = Alignment(wrap_text=True, vertical="top")
@@ -5322,7 +5326,7 @@ def aud_export_word(audit_id, path):
     if not rows:
         cells = table.add_row().cells
         cells[0].text = "No audit findings have been recorded for this audit."
-    img_col = headers.index("Evidence Image") if "Evidence Image" in headers else -1
+    img_col = headers.index("Evidence") if "Evidence" in headers else -1
     for row in rows:
         cells = table.add_row().cells
         for i, val in enumerate(row):
@@ -5418,12 +5422,12 @@ def aud_export_pdf(audit_id, path):
     story.append(Spacer(1, 6))
     wrapped_headers = [Paragraph(f"<b>{pdf_text(h)}</b>", styles["BodyText"]) for h in headers]
     data = [wrapped_headers]
-    img_idx = headers.index("Evidence Image") if "Evidence Image" in list(headers) else -1
+    img_idx = headers.index("Evidence") if "Evidence" in list(headers) else -1
     for row in rows:
         cells_out = []
         for ci, value in enumerate(row):
-            if ci == img_idx and value:
-                value = Path(str(value)).name
+            if ci == img_idx:
+                value = "Image attached" if value else "—"
             cells_out.append(Paragraph(pdf_text(value), styles["BodyText"]))
         data.append(cells_out)
     if len(data) == 1:
@@ -12801,6 +12805,7 @@ class MainWindow(QMainWindow):
 
     # ---------------- Audit Register (drill-down / UI report view) ----------------
     def _aud_register_dialog(self, audit_id, on_change=None):
+        """Simple audit findings register (observation-style): table + in-cell evidence thumbnails."""
         aud_sync_capa_stages(audit_id)
         audit = aud_get(audit_id)
         if not audit:
@@ -12811,17 +12816,15 @@ class MainWindow(QMainWindow):
         d.setWindowFlags(d.windowFlags() | Qt.WindowType.WindowMinMaxButtonsHint | Qt.WindowType.WindowCloseButtonHint)
         d.setSizeGripEnabled(True)
         d.setMinimumSize(800, 560)
-        # Target ~75–90% of available screen; clamp so it never goes off-screen
         try:
             screen = QApplication.primaryScreen()
             if screen:
                 area = screen.availableGeometry()
-                target_w = max(int(area.width() * 0.78), min(1200, area.width() - 40))
-                target_h = max(int(area.height() * 0.78), min(720, area.height() - 40))
-                d.resize(min(target_w, area.width() - 24), min(target_h, area.height() - 24))
+                d.resize(min(int(area.width() * 0.82), area.width() - 24),
+                         min(int(area.height() * 0.82), area.height() - 24))
             else:
                 d.resize(1200, 720)
-            fit_dialog_to_desktop(d, 0.90, 0.88)
+            fit_dialog_to_desktop(d, 0.88, 0.85)
         except Exception:
             d.resize(1100, 700)
 
@@ -12841,155 +12844,82 @@ class MainWindow(QMainWindow):
         summary.setStyleSheet("font-weight:bold;")
         root.addWidget(summary)
 
-        # Main table + detail/preview panel (observation text + evidence image)
-        split = QSplitter(Qt.Orientation.Vertical)
-        table = self._aud_table(AUD_REGISTER_HEADERS)
+        # Columns: keep register headers but Evidence shows thumbnail in cell
+        headers = list(AUD_REGISTER_HEADERS)
+        table = self._aud_table(headers)
         self._aud_readonly(table)
         table.setWordWrap(True)
-        table.verticalHeader().setDefaultSectionSize(48)
-        split.addWidget(table)
+        table.verticalHeader().setDefaultSectionSize(72)
+        root.addWidget(table, 1)
 
-        detail = QWidget()
-        detail_lay = QHBoxLayout(detail)
-        detail_lay.setContentsMargins(4, 4, 4, 4)
-        obs_box = QGroupBox("Selected finding — full observation / evidence detail")
-        obs_lay = QVBoxLayout(obs_box)
-        obs_text = QTextEdit()
-        obs_text.setReadOnly(True)
-        obs_text.setMinimumHeight(120)
-        obs_text.setStyleSheet("background:#FFFFFF;color:#102A43;border:1px solid #94a3b8;")
-        obs_lay.addWidget(obs_text)
-        detail_lay.addWidget(obs_box, 3)
-
-        prev_box = QGroupBox("Evidence preview")
-        prev_lay = QVBoxLayout(prev_box)
-        evidence_preview = QLabel("Select a finding row to preview attached evidence")
-        evidence_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        evidence_preview.setMinimumHeight(140)
-        evidence_preview.setMinimumWidth(220)
-        evidence_preview.setStyleSheet("background:#FFFFFF;border:1px solid #94a3b8;border-radius:4px;")
-        prev_lay.addWidget(evidence_preview)
-        open_file_btn = QPushButton("Open evidence file")
-        open_file_btn.setEnabled(False)
-        prev_lay.addWidget(open_file_btn)
-        detail_lay.addWidget(prev_box, 2)
-        split.addWidget(detail)
-        split.setStretchFactor(0, 3)
-        split.setStretchFactor(1, 2)
-        split.setSizes([420, 220])
-        root.addWidget(split, 1)
-
-        # Footer buttons always visible (outside scroll)
         btns = QHBoxLayout()
         excel_btn = QPushButton("Export Excel")
         word_btn = QPushButton("Export Word")
         pdf_btn = QPushButton("Export PDF")
         edit_btn = QPushButton("Edit Submitted Audit")
+        open_co_btn = QPushButton("Open Close-out")
         close_btn = QPushButton("Close")
-        for b in (excel_btn, word_btn, pdf_btn, edit_btn, close_btn):
+        for b in (excel_btn, word_btn, pdf_btn, edit_btn, open_co_btn, close_btn):
             b.setMinimumHeight(36)
-            b.setMinimumWidth(120)
+            b.setMinimumWidth(110)
         edit_btn.setStyleSheet("font-weight:bold;background:#17365D;color:white;")
-        edit_btn.setToolTip("Open this audit in the Audit tab so findings can be edited and re-saved.")
+        open_co_btn.setStyleSheet("font-weight:bold;background:#0f766e;color:white;")
         btns.addWidget(excel_btn)
         btns.addWidget(word_btn)
         btns.addWidget(pdf_btn)
         btns.addStretch(1)
+        btns.addWidget(open_co_btn)
         btns.addWidget(edit_btn)
         btns.addWidget(close_btn)
         root.addLayout(btns)
 
-        # Wider columns for observation/evidence detail
-        widths = [120, 130, 100, 70, 90, 160, 280, 180, 100, 90, 55, 80, 100, 120]
-        state = {"finding_ids": [], "evidence_path": ""}
+        state = {"finding_ids": []}
+        evid_col = headers.index("Evidence") if "Evidence" in headers else 6
 
-        def _finding_id_for_row(ri):
-            ids = state.get("finding_ids") or []
-            if 0 <= ri < len(ids):
-                return ids[ri]
-            return None
+        def _thumb_widget(img_path, label_text=""):
+            w = QWidget()
+            lay = QVBoxLayout(w)
+            lay.setContentsMargins(2, 2, 2, 2)
+            lay.setSpacing(2)
+            lab = QLabel()
+            lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lab.setMinimumHeight(56)
+            lab.setStyleSheet("background:#fff;border:1px solid #cbd5e1;border-radius:3px;")
+            p = Path(img_path) if img_path else None
+            if p and p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}:
+                pix = QPixmap(str(p))
+                if not pix.isNull():
+                    lab.setPixmap(pix.scaled(96, 56, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+                else:
+                    lab.setText(p.name[:18])
+            elif p and p.is_file():
+                lab.setText(p.name[:20])
+            else:
+                lab.setText(label_text[:40] if label_text else "—")
+            lay.addWidget(lab)
+            return w
 
-        def _preview_row(ri, _ci=None):
-            fid = _finding_id_for_row(ri)
-            obs_text.setPlainText("")
-            evidence_preview.setPixmap(QPixmap())
-            evidence_preview.setText("No evidence image for this finding")
-            open_file_btn.setEnabled(False)
-            state["evidence_path"] = ""
-            if not fid:
-                return
-            f = db.fetchone("SELECT * FROM aud_findings WHERE id=?", (fid,))
-            if not f:
-                return
-            obs = ""
-            try:
-                obs = safe(f["observation_text"]) if "observation_text" in f.keys() else ""
-            except Exception:
-                obs = ""
-            evid = safe(f["evidence"])
-            checklist = safe(f["checklist_pts"])
-            ca = safe(f["corrective_action"])
-            blocks = []
-            if obs:
-                blocks.append("OBSERVATION:\n" + obs)
-            if checklist:
-                blocks.append("CHECKLIST / CLAUSE POINTS:\n" + checklist)
-            if evid:
-                blocks.append("EVIDENCE NOTES:\n" + evid)
-            if ca:
-                blocks.append("CORRECTIVE ACTION:\n" + ca)
-            blocks.append(
-                f"Responsible: {safe(f['responsible']) or '—'}   |   Target: {safe(f['target_date']) or '—'}   |   "
-                f"Status: {safe(f['status']) or '—'}   |   Close-out: {safe(f['closeout_status']) if 'closeout_status' in f.keys() else '—'}"
-            )
-            obs_text.setPlainText("\n\n".join(blocks) if blocks else "No detailed observation text recorded.")
-            # first image attachment
-            img_path = ""
+        def _first_image_for(fid):
             try:
                 for att in aud_finding_attachments(int(fid)):
                     p = Path(safe(att["file_path"]))
-                    if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff"}:
-                        img_path = str(p)
-                        break
-                if not img_path:
-                    for att in aud_finding_attachments(int(fid)):
-                        p = Path(safe(att["file_path"]))
-                        if p.is_file():
-                            img_path = str(p)
-                            break
+                    if p.is_file():
+                        return str(p)
             except Exception:
-                img_path = ""
-            if img_path:
-                state["evidence_path"] = img_path
-                open_file_btn.setEnabled(True)
-                p = Path(img_path)
-                if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}:
-                    pix = QPixmap(img_path)
-                    if not pix.isNull():
-                        evidence_preview.setPixmap(
-                            pix.scaled(360, 160, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-                        )
-                        evidence_preview.setText("")
-                    else:
-                        evidence_preview.setText(p.name + "\n(could not render)")
-                else:
-                    evidence_preview.setText(p.name + "\n(non-image — use Open)")
-            else:
-                evidence_preview.setText("No attachment on this finding")
+                pass
+            return ""
 
         def load():
             aud_sync_capa_stages(audit_id)
             a = aud_get(audit_id)
             procs = ", ".join(aud_parse_procedures(a["procedures"])) or "—"
             info.setText(
-                f"<table cellspacing='6'><tr>"
-                f"<td><b>Audit Type:</b> {safe(a['audit_type'])}</td><td><b>Date:</b> {safe(a['audit_date'])}</td>"
-                f"<td><b>Location:</b> {safe(a['location'])}</td><td><b>Auditor:</b> {safe(a['auditor'])}</td>"
-                f"<td><b>Auditee:</b> {safe(a['auditee']) or '—'}</td><td><b>Status:</b> {safe(a['status'])}</td></tr>"
-                f"<tr><td colspan='6'><b>Procedures:</b> {procs} &nbsp; <b>ISO Standard:</b> {safe(a['standard']) or '—'}</td></tr></table>"
+                f"<b>Type:</b> {safe(a['audit_type'])} &nbsp;|&nbsp; <b>Date:</b> {safe(a['audit_date'])} &nbsp;|&nbsp; "
+                f"<b>Location:</b> {safe(a['location'])} &nbsp;|&nbsp; <b>Auditor:</b> {safe(a['auditor'])} &nbsp;|&nbsp; "
+                f"<b>Auditee:</b> {safe(a['auditee']) or '—'} &nbsp;|&nbsp; <b>Status:</b> {safe(a['status'])}<br>"
+                f"<b>Procedures:</b> {procs} &nbsp; <b>ISO:</b> {safe(a['standard']) or '—'}"
             )
-            headers, rows = aud_register_table(audit_id)
-            # Parallel finding ids for row selection / preview
+            headers_r, rows = aud_register_table(audit_id)
             fids = []
             for f in aud_findings(audit_id):
                 obs = ""
@@ -13003,31 +12933,53 @@ class MainWindow(QMainWindow):
             state["finding_ids"] = fids
             closed = sum(1 for r in rows if len(r) > 11 and safe(r[11]) == "Closed")
             total = len(rows)
-            open_count = total - closed
-            open_pct = (open_count * 100.0 / total) if total else 0.0
-            closed_pct = (closed * 100.0 / total) if total else 0.0
             summary.setText(
-                f"Total findings: {total}   |   Open: {open_count} ({open_pct:.1f}%)   |   "
-                f"Closed: {closed} ({closed_pct:.1f}%)   |   CAPA routed: {sum(1 for r in rows if len(r) > 10 and safe(r[10]) == 'Yes')}"
+                f"Total findings: {total}   |   Open: {total - closed}   |   Closed: {closed}   |   "
+                f"CAPA routed: {sum(1 for r in rows if len(r) > 10 and safe(r[10]) == 'Yes')}"
             )
+            table.clearContents()
             table.setRowCount(len(rows))
             for ri, row in enumerate(rows):
+                fid = fids[ri] if ri < len(fids) else None
                 for ci, val in enumerate(row):
-                    table.setItem(ri, ci, self._aud_item(val, fids[ri] if ri < len(fids) else None))
+                    if ci == evid_col:
+                        # In-cell evidence thumbnail (not path text)
+                        img = _first_image_for(fid) if fid else ""
+                        short = (safe(val)[:80] + "…") if safe(val) and len(safe(val)) > 80 else safe(val)
+                        # Keep full observation in Evidence column text is long - put observation in item tooltip
+                        # Display: thumbnail preferred; if only text, show observation snippet
+                        if img:
+                            table.setCellWidget(ri, ci, _thumb_widget(img, short))
+                            item = self._aud_item(short or Path(img).name, fid)
+                            item.setToolTip(safe(val) or img)
+                            table.setItem(ri, ci, item)
+                        else:
+                            table.setItem(ri, ci, self._aud_item(short or "—", fid))
+                            if table.item(ri, ci):
+                                table.item(ri, ci).setToolTip(safe(val))
+                    else:
+                        table.setItem(ri, ci, self._aud_item(val, fid))
+            widths = [110, 120, 90, 60, 80, 140, 160, 150, 90, 85, 50, 70, 90, 110]
             for ci, wd in enumerate(widths):
                 if ci < table.columnCount():
                     table.setColumnWidth(ci, wd)
-            # stretch evidence + corrective columns
             try:
-                table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+                table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
                 table.horizontalHeader().setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
             except Exception:
                 pass
             table.resizeRowsToContents()
             edit_btn.setEnabled(safe(a["status"]) in ("Submitted", "In Progress", "Completed", "Scheduled"))
-            if table.rowCount():
-                table.selectRow(0)
-                _preview_row(0)
+
+        def selected_finding_id():
+            r = table.currentRow()
+            if r < 0:
+                return None
+            item = table.item(r, 0) or table.item(r, 1)
+            if item and item.data(Qt.ItemDataRole.UserRole):
+                return int(item.data(Qt.ItemDataRole.UserRole))
+            ids = state.get("finding_ids") or []
+            return ids[r] if 0 <= r < len(ids) else None
 
         def export_excel():
             path, _ = QFileDialog.getSaveFileName(d, "Export Audit Register (Excel)",
@@ -13095,28 +13047,24 @@ class MainWindow(QMainWindow):
                 ctx["open_checklist"](audit_id)
                 if callable(ctx.get("refresh_checklist_options")):
                     ctx["refresh_checklist_options"]()
-            else:
-                QMessageBox.information(
-                    self, "Edit Audit",
-                    "Open the Audit tab and select this audit from the list to continue editing."
-                )
 
-        def open_evidence_file():
-            p = state.get("evidence_path") or ""
-            if p and Path(p).is_file():
-                QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(p).resolve())))
+        def open_closeout():
+            fid = selected_finding_id()
+            if not fid:
+                QMessageBox.information(d, "Select Finding", "Select a finding row first.")
+                return
+            self._aud_closeout_dialog(int(fid), on_change=load)
 
-        table.itemSelectionChanged.connect(lambda: _preview_row(table.currentRow()) if table.currentRow() >= 0 else None)
-        table.cellClicked.connect(lambda r, c: _preview_row(r))
-        open_file_btn.clicked.connect(open_evidence_file)
         excel_btn.clicked.connect(export_excel)
         word_btn.clicked.connect(export_word)
         pdf_btn.clicked.connect(export_pdf)
         edit_btn.clicked.connect(edit_submitted)
+        open_co_btn.clicked.connect(open_closeout)
+        table.cellDoubleClicked.connect(lambda *_: open_closeout())
         close_btn.clicked.connect(d.accept)
         load()
         try:
-            fit_dialog_to_desktop(d, 0.90, 0.88)
+            fit_dialog_to_desktop(d, 0.88, 0.85)
         except Exception:
             pass
         d.exec()
@@ -14000,7 +13948,7 @@ class MainWindow(QMainWindow):
         return self._aud_build_findings_register(ctx)
 
     def _aud_closeout_dialog(self, finding_id, on_change=None):
-        """Close-out workspace aligned with Observation close-out: details, evidence cards, submit/review/approve."""
+        """Simple observation-style close-out: details, attach evidence with preview, Submit / Review / Approve."""
         f = db.fetchone(
             """SELECT f.*, a.number AS audit_number, a.audit_type, a.audit_date, a.location,
                       a.auditor AS audit_auditor, a.auditee
@@ -14014,235 +13962,285 @@ class MainWindow(QMainWindow):
         d.setWindowTitle(f"Close-out — {safe(f['finding_no'])} / {safe(f['audit_number'])}")
         d.setWindowFlags(d.windowFlags() | Qt.WindowType.WindowMinMaxButtonsHint | Qt.WindowType.WindowCloseButtonHint)
         d.setSizeGripEnabled(True)
-        d.setMinimumSize(720, 520)
+        d.setMinimumSize(700, 500)
         try:
             screen = QApplication.primaryScreen()
             if screen:
                 area = screen.availableGeometry()
-                d.resize(min(int(area.width() * 0.80), area.width() - 30),
-                         min(int(area.height() * 0.85), area.height() - 30))
-            else:
-                d.resize(1040, 780)
-            fit_dialog_to_desktop(d, 0.88, 0.86)
+                d.resize(min(int(area.width() * 0.72), area.width() - 30),
+                         min(int(area.height() * 0.82), area.height() - 30))
+            fit_dialog_to_desktop(d, 0.78, 0.84)
         except Exception:
-            d.resize(1000, 740)
-        root = QVBoxLayout(d)
-        root.setContentsMargins(10, 10, 10, 8)
-        scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QFrame.Shape.NoFrame)
-        body = QWidget(); lay = QVBoxLayout(body)
+            d.resize(900, 700)
 
-        title = QLabel(f"AUDIT FINDING CLOSE-OUT — {safe(f['finding_no'])}")
+        root = QVBoxLayout(d)
+        root.setContentsMargins(12, 12, 12, 10)
+        scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QFrame.Shape.NoFrame)
+        body = QWidget(); lay = QVBoxLayout(body); lay.setSpacing(8)
+
+        title = QLabel(f"Close-out — {safe(f['finding_no'])}")
         title.setStyleSheet("font-size:18px;font-weight:bold;color:#17365D;")
         lay.addWidget(title)
-
-        info = QLabel(
-            f"<b>Audit No.:</b> {safe(f['audit_number'])} &nbsp;|&nbsp; "
-            f"<b>Type:</b> {safe(f['audit_type'])} &nbsp;|&nbsp; "
-            f"<b>Date:</b> {safe(f['audit_date'])}<br>"
-            f"<b>Location:</b> {safe(f['location'])} &nbsp;|&nbsp; "
-            f"<b>Auditor:</b> {safe(f['audit_auditor'])} &nbsp;|&nbsp; "
-            f"<b>Auditee:</b> {safe(f['auditee']) or '—'}<br>"
-            f"<b>Status:</b> {safe(f['status'])} &nbsp;|&nbsp; "
-            f"<b>Close-out Status:</b> {safe(f['closeout_status']) or 'Open'} &nbsp;|&nbsp; "
-            f"<b>CAPA:</b> {safe(f['capa_number']) or 'Not linked'}"
+        meta = QLabel(
+            f"<b>Audit:</b> {safe(f['audit_number'])} &nbsp;|&nbsp; <b>Type:</b> {safe(f['audit_type'])} &nbsp;|&nbsp; "
+            f"<b>Date:</b> {safe(f['audit_date'])} &nbsp;|&nbsp; <b>Location:</b> {safe(f['location'])}<br>"
+            f"<b>Status:</b> {safe(f['status'])} &nbsp;|&nbsp; <b>Close-out:</b> {safe(f['closeout_status']) or 'Open'}"
+            + (f" &nbsp;|&nbsp; <b>CAPA:</b> {safe(f['capa_number'])}" if safe(f['capa_number']) else "")
         )
-        info.setTextFormat(Qt.TextFormat.RichText); info.setWordWrap(True)
-        lay.addWidget(info)
+        meta.setWordWrap(True); meta.setTextFormat(Qt.TextFormat.RichText)
+        lay.addWidget(meta)
 
-        def boxed(heading, text_value):
+        obs = safe(f["observation_text"]) if "observation_text" in f.keys() else ""
+        if not obs:
+            obs = safe(f["evidence"]) or safe(f["checklist_pts"])
+        for heading, value in (
+            ("Observation / Finding", obs),
+            ("Corrective Action", safe(f["corrective_action"])),
+            ("Responsible / Target", f"{safe(f['responsible']) or '—'}  |  Target: {safe(f['target_date']) or '—'}"),
+        ):
             g = QGroupBox(heading)
             gl = QVBoxLayout(g)
-            lab = QLabel(xml_safe(text_value) or "—")
+            lab = QLabel(xml_safe(value) or "—")
             lab.setWordWrap(True)
+            lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             gl.addWidget(lab)
             lay.addWidget(g)
 
-        boxed("Observation / Finding", safe(f["observation_text"]) or safe(f["evidence"]) or safe(f["checklist_pts"]))
-        boxed("Evidence recorded during audit", safe(f["evidence"]))
-        boxed("Corrective Action", safe(f["corrective_action"]))
-        days_label, overdue = aud_days_remaining(f["target_date"], safe(f["closeout_status"]) or safe(f["status"]))
-        boxed("Responsible / Target", f"Responsible: {safe(f['responsible']) or '—'}    Target Date: {safe(f['target_date']) or '—'}    {days_label}")
-
+        # Evidence cards (observation-style)
         evidence_box = QGroupBox("Close-out Evidence")
         el = QVBoxLayout(evidence_box)
-        evidence_list = QListWidget()
-        evidence_paths = []
-        for a in aud_finding_attachments(finding_id):
-            fp = safe(a["file_path"])
-            evidence_paths.append(fp)
-            item = QListWidgetItem(f"{Path(fp).name}  ({safe(a['attachment_type'])})")
-            item.setData(Qt.ItemDataRole.UserRole, fp)
-            evidence_list.addItem(item)
-        if evidence_list.count() == 0 and safe(f["closeout_evidence"]):
-            for name in safe(f["closeout_evidence"]).split(";"):
-                if name.strip():
-                    evidence_list.addItem(name.strip())
-        preview = QLabel("Select a file to preview")
-        preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        preview.setMinimumHeight(160)
-        preview.setStyleSheet("background:#ffffff;border:1px solid #94a3b8;border-radius:4px;")
-        def show_preview():
-            item = evidence_list.currentItem()
-            if not item:
-                return
-            fp = item.data(Qt.ItemDataRole.UserRole) or ""
-            if not fp:
-                # try resolve by name
-                name = item.text().split("  (")[0].strip()
-                for a in aud_finding_attachments(finding_id):
-                    if Path(safe(a["file_path"])).name == name:
-                        fp = safe(a["file_path"]); break
-            p = Path(fp) if fp else None
-            if p and p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}:
-                pix = QPixmap(str(p))
-                if not pix.isNull():
-                    preview.setPixmap(pix.scaled(360, 150, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-                    return
-            if p and p.is_file():
-                preview.setText(f"{p.name}\n(non-image — double-click list to open)")
-            else:
-                preview.setText("File not available for preview")
-        evidence_list.currentItemChanged.connect(lambda *_: show_preview())
-        evidence_list.itemDoubleClicked.connect(lambda it: QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(it.data(Qt.ItemDataRole.UserRole) or "").resolve()))) if it and it.data(Qt.ItemDataRole.UserRole) else None)
-        el.addWidget(preview)
-        el.addWidget(evidence_list)
-        if evidence_list.count():
-            evidence_list.setCurrentRow(0)
-            show_preview()
+        cards_host = QWidget()
+        cards_lay = QVBoxLayout(cards_host)
+        cards_lay.setContentsMargins(0, 0, 0, 0)
         pending_paths = []
-        path_row = QHBoxLayout()
+
+        def refresh_cards():
+            while cards_lay.count():
+                item = cards_lay.takeAt(0)
+                w = item.widget()
+                if w:
+                    w.deleteLater()
+            atts = list(aud_finding_attachments(finding_id) or [])
+            for p in pending_paths:
+                atts.append({"file_path": p, "attachment_type": "New (not saved)"})
+            if not atts:
+                cards_lay.addWidget(QLabel("No evidence attached yet. Use Browse to add files."))
+                return
+            for a in atts:
+                fp = safe(a["file_path"] if not isinstance(a, dict) else a.get("file_path", a["file_path"]))
+                try:
+                    fp = safe(a["file_path"])
+                except Exception:
+                    fp = safe(a.get("file_path", ""))
+                card = QFrame()
+                card.setFrameShape(QFrame.Shape.StyledPanel)
+                card.setStyleSheet("QFrame{background:#f8fafc;border:1px solid #94a3b8;border-radius:6px;}")
+                cl = QHBoxLayout(card)
+                prev = QLabel()
+                prev.setFixedSize(120, 90)
+                prev.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                prev.setStyleSheet("background:#fff;border:1px solid #cbd5e1;")
+                pth = Path(fp) if fp else None
+                if pth and pth.is_file() and pth.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}:
+                    pix = QPixmap(str(pth))
+                    if not pix.isNull():
+                        prev.setPixmap(pix.scaled(118, 88, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+                    else:
+                        prev.setText("Image")
+                elif pth and pth.is_file():
+                    prev.setText(pth.suffix.upper() or "FILE")
+                else:
+                    prev.setText("Missing")
+                cl.addWidget(prev)
+                right = QVBoxLayout()
+                name = Path(fp).name if fp else "—"
+                right.addWidget(QLabel(f"<b>{xml_safe(name)}</b>"))
+                typ = ""
+                try:
+                    typ = safe(a["attachment_type"]) if "attachment_type" in a.keys() else safe(a.get("attachment_type", ""))
+                except Exception:
+                    typ = ""
+                if typ:
+                    right.addWidget(QLabel(typ))
+                open_b = QPushButton("Open")
+                open_b.setMaximumWidth(100)
+
+                def _open(path=fp):
+                    if path and Path(path).is_file():
+                        QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).resolve())))
+
+                open_b.clicked.connect(_open)
+                right.addWidget(open_b)
+                right.addStretch(1)
+                cl.addLayout(right, 1)
+                cards_lay.addWidget(card)
+
+        refresh_cards()
+        el.addWidget(cards_host)
+        row = QHBoxLayout()
         path_edit = QLineEdit(); path_edit.setPlaceholderText("Selected file path…")
         browse = QPushButton("Browse…")
-        add_path = QPushButton("Add File")
+        add_btn = QPushButton("Add Evidence")
         def choose():
             p, _ = QFileDialog.getOpenFileName(d, "Select Close-out Evidence")
-            if p: path_edit.setText(p)
+            if p:
+                path_edit.setText(p)
         def add_file():
             p = path_edit.text().strip()
             if not p or not Path(p).exists():
                 QMessageBox.warning(d, "File Required", "Choose an existing evidence file.")
                 return
             pending_paths.append(p)
-            evidence_list.addItem(f"[new] {Path(p).name}")
             path_edit.clear()
-        browse.clicked.connect(choose); add_path.clicked.connect(add_file)
-        path_row.addWidget(path_edit, 1); path_row.addWidget(browse); path_row.addWidget(add_path)
-        el.addLayout(path_row)
+            refresh_cards()
+        browse.clicked.connect(choose)
+        add_btn.clicked.connect(add_file)
+        row.addWidget(path_edit, 1); row.addWidget(browse); row.addWidget(add_btn)
+        el.addLayout(row)
         lay.addWidget(evidence_box)
 
         comments = QTextEdit()
         comments.setPlaceholderText("Close-out comments / verification notes")
         comments.setPlainText(safe(f["closeout_comments"]))
-        comments.setMaximumHeight(120)
-        lay.addWidget(QLabel("<b>Close-out Comments</b>"))
+        comments.setMaximumHeight(100)
+        lay.addWidget(QLabel("<b>Comments</b>"))
         lay.addWidget(comments)
 
-        submitter = QLineEdit(); submitter.setPlaceholderText("Submitted by (responsible person)")
-        submitter.setText(safe(f["closeout_submitted_by"]) or safe(f["responsible"]))
-        approver = QLineEdit(); approver.setPlaceholderText("Senior approver name")
-        approver.setText(safe(f["closeout_approved_by"]))
         form = QFormLayout()
+        submitter = QLineEdit(safe(f["closeout_submitted_by"]) or safe(f["responsible"]))
+        submitter.setPlaceholderText("Submitted by")
+        reviewer = QLineEdit()
+        reviewer.setPlaceholderText("Reviewed by")
+        approver = QLineEdit(safe(f["closeout_approved_by"]))
+        approver.setPlaceholderText("Approved by")
         form.addRow("Submitted By:", submitter)
-        form.addRow("Senior Approver:", approver)
+        form.addRow("Reviewed By:", reviewer)
+        form.addRow("Approved By:", approver)
         lay.addLayout(form)
-
-        status_lab = QLabel(f"Current close-out status: <b>{safe(f['closeout_status']) or 'Open'}</b>")
+        status_lab = QLabel(f"Current status: <b>{safe(f['closeout_status']) or 'Open'}</b>")
         status_lab.setTextFormat(Qt.TextFormat.RichText)
         lay.addWidget(status_lab)
 
         scroll.setWidget(body)
         root.addWidget(scroll, 1)
+
         btns = QHBoxLayout()
         save_btn = QPushButton("Save for later")
-        submit_btn = QPushButton("Submit for review")
-        approve_btn = QPushButton("Approve")
-        reject_btn = QPushButton("Return for Correction")
-        close_btn = QPushButton("Close Window")
-        save_btn.setToolTip("Save comments and evidence without submitting for review.")
-        submit_btn.setToolTip("Submit this close-out for senior review.")
-        approve_btn.setToolTip("Senior approve and close the finding.")
-        submit_btn.setStyleSheet("font-weight:bold;background:#17365D;color:white;")
-        approve_btn.setStyleSheet("font-weight:bold;background:#1B5E20;color:white;")
-        for b in (save_btn, submit_btn, approve_btn, reject_btn, close_btn):
+        submit_btn = QPushButton("Submit for Review")
+        review_btn = QPushButton("Mark Reviewed")
+        approve_btn = QPushButton("Approve & Close")
+        close_btn = QPushButton("Close")
+        for b in (save_btn, submit_btn, review_btn, approve_btn, close_btn):
             b.setMinimumHeight(36)
-            btns.addWidget(b)
+            b.setMinimumWidth(120)
+        submit_btn.setStyleSheet("font-weight:bold;background:#17365D;color:white;")
+        approve_btn.setStyleSheet("font-weight:bold;background:#0f766e;color:white;")
+        btns.addWidget(save_btn)
+        btns.addWidget(submit_btn)
+        btns.addWidget(review_btn)
+        btns.addWidget(approve_btn)
+        btns.addStretch(1)
+        btns.addWidget(close_btn)
         root.addLayout(btns)
 
-        def save_draft_only():
+        def _persist_pending(who):
+            for p in list(pending_paths):
+                try:
+                    aud_add_finding_attachment(finding_id, p, who or "User", "Close-out Evidence")
+                except Exception:
+                    logging.exception("attach closeout evidence")
+            pending_paths.clear()
+            refresh_cards()
+
+        def do_save():
             try:
-                for p in list(pending_paths):
-                    aud_add_finding_attachment(finding_id, p, submitter.text().strip() or "User", "Close-out Evidence")
-                pending_paths.clear()
+                _persist_pending(submitter.text().strip())
                 db.execute(
-                    "UPDATE aud_findings SET closeout_comments=?, updated_at=? WHERE id=?",
-                    (comments.toPlainText().strip(), aud_ts(), finding_id)
+                    "UPDATE aud_findings SET closeout_comments=?, closeout_submitted_by=?, updated_at=? WHERE id=?",
+                    (comments.toPlainText().strip(), submitter.text().strip(), aud_ts(), finding_id),
                 )
-                QMessageBox.information(d, "Saved for later", "Close-out comments and evidence were saved. You can continue editing later.")
-                if on_change: on_change()
+                QMessageBox.information(d, "Saved", "Close-out details saved for later.")
+                status_lab.setText(f"Current status: <b>{safe(db.fetchone('SELECT closeout_status FROM aud_findings WHERE id=?', (finding_id,))['closeout_status']) or 'Open'}</b>")
+                if on_change:
+                    on_change()
             except Exception as exc:
-                logging.exception("Close-out draft save failed")
-                QMessageBox.critical(d, "Save Failed", str(exc))
+                logging.exception("closeout save")
+                QMessageBox.warning(d, "Save Failed", str(exc))
 
         def do_submit():
-            if not submitter.text().strip():
-                QMessageBox.warning(d, "Submitter Required", "Enter the name of the person submitting the close-out.")
+            who = submitter.text().strip()
+            if not who:
+                QMessageBox.warning(d, "Name Required", "Enter Submitted By name.")
                 return
             try:
-                aud_submit_closeout(finding_id, comments.toPlainText().strip(), list(pending_paths), submitter.text().strip())
+                paths = list(pending_paths)
+                aud_submit_closeout(finding_id, comments.toPlainText().strip(), paths, who)
                 pending_paths.clear()
-                QMessageBox.information(d, "Submitted for Review",
-                    "Close-out has been submitted for senior review. It will show as Closed only after approval.")
-                if on_change: on_change()
-                d.accept()
+                refresh_cards()
+                QMessageBox.information(d, "Submitted", "Finding submitted for review.")
+                status_lab.setText("Current status: <b>Submitted for Review</b>")
+                if on_change:
+                    on_change()
             except Exception as exc:
-                logging.exception("Close-out submit failed")
+                logging.exception("closeout submit")
                 QMessageBox.warning(d, "Submit Failed", str(exc))
 
-        def do_approve():
-            if not approver.text().strip():
-                QMessageBox.warning(d, "Approver Required", "Enter the senior approver name.")
-                return
+        def do_review():
+            who = reviewer.text().strip()
+            if not who:
+                name, ok = QInputDialog.getText(d, "Review", "Reviewed by — full name:")
+                if not ok or not name.strip():
+                    return
+                reviewer.setText(name.strip())
+                who = name.strip()
             try:
-                # Ensure any pending files are stored first
-                for p in list(pending_paths):
-                    aud_add_finding_attachment(finding_id, p, approver.text().strip(), "Close-out Evidence")
-                pending_paths.clear()
-                # Allow direct approve only when already submitted, otherwise force submit path
+                _persist_pending(who)
+                db.execute(
+                    """UPDATE aud_findings SET closeout_status=?, closeout_comments=?, updated_at=? WHERE id=?""",
+                    ("Pending Approval", comments.toPlainText().strip() or f"Reviewed by {who}", aud_ts(), finding_id),
+                )
+                QMessageBox.information(d, "Reviewed", "Marked as reviewed — ready for approval.")
+                status_lab.setText("Current status: <b>Pending Approval</b>")
+                if on_change:
+                    on_change()
+            except Exception as exc:
+                logging.exception("closeout review")
+                QMessageBox.warning(d, "Review Failed", str(exc))
+
+        def do_approve():
+            who = approver.text().strip()
+            if not who:
+                name, ok = QInputDialog.getText(d, "Approve", "Approved by — full name:")
+                if not ok or not name.strip():
+                    return
+                approver.setText(name.strip())
+                who = name.strip()
+            try:
+                _persist_pending(who)
                 cur = db.fetchone("SELECT closeout_status FROM aud_findings WHERE id=?", (finding_id,))
                 if safe(cur["closeout_status"]) not in ("Submitted for Review", "Pending Approval"):
-                    aud_submit_closeout(finding_id, comments.toPlainText().strip(), [], submitter.text().strip() or approver.text().strip())
-                aud_approve_closeout(finding_id, approver.text().strip(), comments.toPlainText().strip())
-                QMessageBox.information(d, "Closed",
-                    "Finding closed after senior approval. Audit Summary Register percentages have been updated. "
-                    "Linked CAPA / observation records were synced where applicable.")
-                if on_change: on_change()
+                    aud_submit_closeout(finding_id, comments.toPlainText().strip(), [], submitter.text().strip() or who)
+                aud_approve_closeout(finding_id, who, comments.toPlainText().strip())
+                QMessageBox.information(d, "Closed", "Finding closed after approval.")
+                if on_change:
+                    on_change()
                 d.accept()
             except Exception as exc:
-                logging.exception("Close-out approve failed")
-                QMessageBox.warning(d, "Approval Failed", str(exc))
+                logging.exception("closeout approve")
+                QMessageBox.warning(d, "Approve Failed", str(exc))
 
-        def do_reject():
-            if not approver.text().strip():
-                QMessageBox.warning(d, "Reviewer Required", "Enter the reviewer name.")
-                return
-            try:
-                aud_reject_closeout(finding_id, approver.text().strip(), comments.toPlainText().strip())
-                QMessageBox.information(d, "Returned", "Close-out returned for further action.")
-                if on_change: on_change()
-                d.accept()
-            except Exception as exc:
-                QMessageBox.warning(d, "Return Failed", str(exc))
-
-        save_btn.clicked.connect(save_draft_only)
+        save_btn.clicked.connect(do_save)
         submit_btn.clicked.connect(do_submit)
+        review_btn.clicked.connect(do_review)
         approve_btn.clicked.connect(do_approve)
-        reject_btn.clicked.connect(do_reject)
         close_btn.clicked.connect(d.reject)
+        try:
+            fit_dialog_to_desktop(d, 0.78, 0.84)
+        except Exception:
+            pass
         d.exec()
 
-    # ============================================================
-    # TAB - AUDIT SUMMARY REGISTER (% open observations per audit)
-    # ============================================================
+
     def _aud_build_summary_register(self, ctx):
         tab = QWidget()
         lay = QVBoxLayout(tab)
