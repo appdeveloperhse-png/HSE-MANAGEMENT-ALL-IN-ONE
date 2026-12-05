@@ -5337,6 +5337,7 @@ def aud_reject_closeout(finding_id, reviewer, comments=""):
 #   attach evidence per corrective action -> Review & Approve -> % -> 100% = Closed.
 # ------------------------------------------------------------
 AUD_ACTION_NO_EVIDENCE = "No Evidence"
+AUD_ACTION_DRAFT = "Draft"
 AUD_ACTION_PENDING = "Pending Review"
 AUD_ACTION_APPROVED = "Approved"
 AUD_ACTION_REJECTED = "Rejected"
@@ -5397,10 +5398,14 @@ def aud_closeout_progress(finding_id):
             status = AUD_ACTION_NO_EVIDENCE
         elif "rejected" in statuses:
             status = AUD_ACTION_REJECTED
-        elif any(s != "approved" for s in statuses):
-            status = AUD_ACTION_PENDING
-        else:
+        elif all(s == "approved" for s in statuses):
             status = AUD_ACTION_APPROVED
+        elif any(s in ("pending review", "pending") for s in statuses):
+            status = AUD_ACTION_PENDING
+        elif any(s in ("draft", "") for s in statuses) or rows:
+            status = AUD_ACTION_DRAFT
+        else:
+            status = AUD_ACTION_PENDING
         reviewed = [r for r in rows if safe(r["reviewed_by"]).strip()]
         last = reviewed[-1] if reviewed else None
         out.append({
@@ -5411,8 +5416,20 @@ def aud_closeout_progress(finding_id):
         })
     total = len(out)
     approved = sum(1 for a in out if a["status"] == AUD_ACTION_APPROVED)
-    pct = 100 if closed else (int(round(100.0 * approved / total)) if total else 0)
-    return {"finding": f, "actions": out, "total": total, "approved": approved, "pct": pct, "closed": closed}
+    evidenced = sum(1 for a in out if a["status"] != AUD_ACTION_NO_EVIDENCE)
+    # Display % prefers approval progress once any action is under review or approved;
+    # otherwise shows evidence-upload progress so Save / Work Later is meaningful.
+    co = safe(f["closeout_status"]).strip().casefold() if "closeout_status" in f.keys() else ""
+    if closed:
+        pct = 100
+    elif co in ("submitted for review", "pending approval", "pending review") or approved > 0:
+        pct = int(round(100.0 * approved / total)) if total else 0
+    else:
+        pct = int(round(100.0 * evidenced / total)) if total else 0
+    return {
+        "finding": f, "actions": out, "total": total, "approved": approved,
+        "evidenced": evidenced, "pct": pct, "closed": closed
+    }
 
 
 def aud_recalc_closeout(finding_id, reviewer=""):
@@ -5453,17 +5470,24 @@ def aud_recalc_closeout(finding_id, reviewer=""):
             except Exception:
                 logging.exception("Audit stage sync after close-out failed")
     else:
-        if any_pending:
-            co_status = "Submitted for Review"
+        current = safe(f["closeout_status"]).strip()
+        current_key = current.casefold()
+        # Preserve explicit workflow stages set by Submit / Review / Approve buttons.
+        if current_key in ("submitted for review", "pending approval") and not any_rejected:
+            co_status = current
         elif any_rejected:
             co_status = "Returned"
-        elif prog["approved"] > 0:
+        elif any_pending and current_key in ("submitted for review", "pending approval", "pending review"):
+            co_status = current if current else "Submitted for Review"
+        elif prog["approved"] > 0 and prog["approved"] < prog["total"]:
+            co_status = current if current_key in ("submitted for review", "pending approval", "in progress") else "In Progress"
+        elif any_evidence:
             co_status = "In Progress"
         else:
             co_status = "Open"
         db.execute(
             "UPDATE aud_findings SET closeout_status=?, status=?, closeout_pct=?, closeout_evidence=?, updated_at=? WHERE id=?",
-            (co_status, "In Progress" if any_evidence else "Open", pct, names, now, finding_id))
+            (co_status, "In Progress" if any_evidence or co_status not in ("Open",) else "Open", pct, names, now, finding_id))
     return aud_closeout_progress(finding_id)
 
 
@@ -5494,9 +5518,13 @@ def aud_add_action_evidence(finding_id, action_index, source_path, uploaded_by="
     db.execute(
         "INSERT INTO aud_finding_attachments(finding_id,file_path,attachment_type,uploaded_by,uploaded_at,action_index,review_status) "
         "VALUES(?,?,?,?,?,?,?)",
-        (finding_id, str(dest), "Close-out Evidence", safe(uploaded_by), now, action_index, AUD_ACTION_PENDING))
-    db.execute("UPDATE aud_findings SET closeout_submitted_by=?, closeout_submitted_at=? WHERE id=?",
-               (safe(uploaded_by), now, finding_id))
+        (finding_id, str(dest), "Close-out Evidence", safe(uploaded_by), now, action_index, AUD_ACTION_DRAFT))
+    # Keep draft evidence editable; explicit Submit for Review promotes Draft -> Pending Review.
+    co = safe(f["closeout_status"]).strip().casefold()
+    if co not in ("submitted for review", "pending approval", "closed", "approved"):
+        db.execute(
+            "UPDATE aud_findings SET closeout_status=?, status=?, closeout_submitted_by=?, updated_at=? WHERE id=?",
+            ("In Progress", "In Progress", safe(uploaded_by), now, finding_id))
     aud_recalc_closeout(finding_id)
     return str(dest)
 
@@ -5553,6 +5581,120 @@ def aud_review_action(finding_id, action_index, decision, reviewer, remark=""):
     merged = (safe(f["closeout_comments"]) + "\n" if safe(f["closeout_comments"]) else "") + note
     db.execute("UPDATE aud_findings SET closeout_comments=?, updated_at=? WHERE id=?", (merged, now, finding_id))
     return aud_recalc_closeout(finding_id, reviewer)
+
+
+def aud_submit_finding_for_review(finding_id, submitted_by):
+    """Promote draft evidence to Pending Review and move finding into the Review queue."""
+    f = db.fetchone("SELECT * FROM aud_findings WHERE id=?", (finding_id,))
+    if not f:
+        raise ValueError("Finding not found.")
+    if aud_finding_is_closed(f):
+        raise ValueError("This finding is already closed.")
+    who = safe(submitted_by).strip()
+    if not who:
+        raise ValueError("Enter the name / ID of the person submitting the close-out.")
+    prog = aud_closeout_progress(finding_id)
+    if prog["evidenced"] < prog["total"] or prog["total"] == 0:
+        raise ValueError(
+            f"Attach evidence to every corrective action before submitting for review "
+            f"({prog['evidenced']}/{prog['total']} complete)."
+        )
+    now = aud_ts()
+    db.execute(
+        "UPDATE aud_finding_attachments SET review_status=? "
+        "WHERE finding_id=? AND lower(trim(COALESCE(review_status,''))) IN ('draft','')",
+        (AUD_ACTION_PENDING, finding_id),
+    )
+    db.execute(
+        """UPDATE aud_findings SET closeout_status=?, status=?, closeout_submitted_by=?,
+           closeout_submitted_at=?, updated_at=? WHERE id=?""",
+        ("Submitted for Review", "In Progress", who, now, now, finding_id),
+    )
+    return aud_recalc_closeout(finding_id)
+
+
+def aud_submit_finding_for_approval(finding_id, reviewed_by):
+    """After evidence review, send the finding to final approval."""
+    f = db.fetchone("SELECT * FROM aud_findings WHERE id=?", (finding_id,))
+    if not f:
+        raise ValueError("Finding not found.")
+    if aud_finding_is_closed(f):
+        raise ValueError("This finding is already closed.")
+    who = safe(reviewed_by).strip()
+    if not who:
+        raise ValueError("Enter the reviewer name.")
+    prog = aud_closeout_progress(finding_id)
+    pending = [a for a in prog["actions"] if a["status"] == AUD_ACTION_PENDING]
+    rejected = [a for a in prog["actions"] if a["status"] == AUD_ACTION_REJECTED]
+    if rejected:
+        raise ValueError("Rejected evidence must be replaced and re-submitted before approval.")
+    if pending:
+        raise ValueError("Review every corrective action before submitting for final approval.")
+    if prog["approved"] < prog["total"]:
+        raise ValueError("All corrective actions must be reviewed/approved before final approval.")
+    now = aud_ts()
+    note = f"[{now[:10]}] Submitted for final approval by {who}"
+    merged = (safe(f["closeout_comments"]) + "\n" if safe(f["closeout_comments"]) else "") + note
+    db.execute(
+        """UPDATE aud_findings SET closeout_status=?, closeout_comments=?,
+           closeout_approved_by='', closeout_approved_at='', updated_at=? WHERE id=?""",
+        ("Pending Approval", merged, now, finding_id),
+    )
+    return aud_closeout_progress(finding_id)
+
+
+def aud_final_approve_finding(finding_id, approved_by, comments=""):
+    """Final approver closes the finding after review."""
+    f = db.fetchone("SELECT * FROM aud_findings WHERE id=?", (finding_id,))
+    if not f:
+        raise ValueError("Finding not found.")
+    if aud_finding_is_closed(f):
+        raise ValueError("This finding is already closed.")
+    who = safe(approved_by).strip()
+    if not who:
+        raise ValueError("Enter the approver name.")
+    co = safe(f["closeout_status"]).strip().casefold()
+    if co not in ("pending approval", "submitted for review"):
+        # Allow approve when every action is already approved even if status lag
+        prog = aud_closeout_progress(finding_id)
+        if prog["approved"] < prog["total"]:
+            raise ValueError("Finding must be Pending Approval (or fully reviewed) before final approval.")
+    now = aud_ts()
+    note = safe(comments).strip()
+    merged = safe(f["closeout_comments"])
+    if note:
+        merged = (merged + "\n" if merged else "") + f"Final approval: {note}"
+    merged = (merged + "\n" if merged else "") + f"[{now[:10]}] Final approval by {who}"
+    db.execute(
+        """UPDATE aud_findings SET closeout_status=?, status=?, closeout_pct=100,
+           closeout_approved_by=?, closeout_approved_at=?, closeout_comments=?, updated_at=? WHERE id=?""",
+        ("Closed", "Closed", who, now, merged, now, finding_id),
+    )
+    # Mark any still-pending evidence as approved
+    db.execute(
+        "UPDATE aud_finding_attachments SET review_status=?, reviewed_by=?, reviewed_at=? "
+        "WHERE finding_id=? AND lower(trim(COALESCE(review_status,''))) IN ('pending review','draft','')",
+        (AUD_ACTION_APPROVED, who, now, finding_id),
+    )
+    capa_no = safe(f["capa_number"])
+    if capa_no:
+        capa = db.fetchone("SELECT * FROM capa WHERE number=?", (capa_no,))
+        if capa:
+            db.execute(
+                "UPDATE capa SET status=?, approval_status=?, approved_by=?, approved_date=?, "
+                "verification=?, action_status=? WHERE id=?",
+                ("Closed", "Approved", who, today(),
+                 f"Closed via Audit finding {safe(f['finding_no'])} final close-out approval.",
+                 "CAPA Action Complete", capa["id"]))
+            try:
+                sync_observation_from_capa(capa)
+            except Exception:
+                logging.exception("Observation sync from CAPA after audit final approval failed")
+        try:
+            aud_sync_capa_stages(None, finding_id)
+        except Exception:
+            logging.exception("Audit stage sync after final approval failed")
+    return aud_closeout_progress(finding_id)
 
 
 def aud_summary_rows():
@@ -5812,6 +5954,14 @@ def aud_export_word(audit_id, path):
     except Exception:
         pass
     add_docx_report_header(document, "AUDIT REGISTER", "AUD", safe(audit["number"]))
+    # Centre-align report header cells so the right-side meta block lines up with the audit table
+    try:
+        hdr_table = document.sections[0].header.tables[0]
+        for cell in hdr_table.rows[0].cells:
+            for para in cell.paragraphs:
+                para.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    except Exception:
+        logging.exception("audit word header centre align")
     p = document.add_paragraph()
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
     r = p.add_run(f"AUDIT REGISTER — {xml_safe(audit['number'])}")
@@ -5886,6 +6036,14 @@ def aud_export_word(audit_id, path):
                     cells[i].text = xml_safe(val)
     style_docx_table(table, header=True, font_size=7)
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    try:
+        for cell in table.rows[0].cells:
+            for para in cell.paragraphs:
+                para.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                for run in para.runs:
+                    run.bold = True
+    except Exception:
+        logging.exception("audit word table header centre")
     # Sum ≈ 9.6" so the grid stays inside landscape margins + page border
     widths = [0.75, 0.85, 0.65, 0.42, 0.55, 1.05, 0.95, 1.35, 0.95, 0.65, 0.60, 0.55]
     for row in table.rows:
@@ -12983,7 +13141,8 @@ class MainWindow(QMainWindow):
             findings_tab = self._aud_build_findings_register(ctx)
             summary_tab = self._aud_build_summary_register(ctx)
             closeout_tab = self._aud_build_closeout_section(ctx)
-            # Order: Dashboard → Schedule → Notifications → Audit → Saved for later → Master → Findings → Summary → Close Out
+            review_tab = self._aud_build_review_approve_section(ctx)
+            # Order: Dashboard → Schedule → Notifications → Audit → Saved for later → Master → Findings → Summary → Close Out → Review and Approve
             tabs.addTab(dash_tab, "Audit Dashboard")
             tabs.addTab(sched_tab, "Schedule Audit")
             tabs.addTab(note_tab, "Notifications")
@@ -12993,6 +13152,7 @@ class MainWindow(QMainWindow):
             tabs.addTab(findings_tab, "Audit Findings Register")
             tabs.addTab(summary_tab, "Audit Summary Register")
             tabs.addTab(closeout_tab, "Close Out")
+            tabs.addTab(review_tab, "Review and Approve")
             refreshers = {
                 0: ctx.get("refresh_dashboard", lambda: None),
                 1: ctx.get("refresh_schedule", lambda: None),
@@ -13003,6 +13163,7 @@ class MainWindow(QMainWindow):
                 6: ctx.get("refresh_findings_register", lambda: None),
                 7: ctx.get("refresh_summary", lambda: None),
                 8: ctx.get("refresh_closeout_section", lambda: None),
+                9: ctx.get("refresh_review_approve", lambda: None),
             }
             tabs.currentChanged.connect(lambda index: refreshers.get(index, lambda: None)())
             ctx["refresh_dashboard"]()
@@ -13386,7 +13547,7 @@ class MainWindow(QMainWindow):
         word_btn = QPushButton("Export Word")
         pdf_btn = QPushButton("Export PDF")
         edit_btn = QPushButton("Edit Submitted Audit")
-        open_co_btn = QPushButton("Open Close-out")
+        open_co_btn = QPushButton("Open Close-out / Submit")
         close_btn = QPushButton("Close")
         for b in (excel_btn, word_btn, pdf_btn, edit_btn, open_co_btn, close_btn):
             b.setMinimumHeight(36)
@@ -13582,7 +13743,7 @@ class MainWindow(QMainWindow):
             if not fid:
                 QMessageBox.information(d, "Select Finding", "Select a finding row first.")
                 return
-            self._aud_closeout_dialog(int(fid), on_change=load)
+            self._aud_closeout_dialog(int(fid), on_change=load, mode="submit")
 
         excel_btn.clicked.connect(export_excel)
         word_btn.clicked.connect(export_word)
@@ -14476,12 +14637,14 @@ class MainWindow(QMainWindow):
         # Backward-compatible alias — combined findings register is the single source of truth.
         return self._aud_build_findings_register(ctx)
 
-    def _aud_closeout_dialog(self, finding_id, on_change=None):
-        """Audit close-out workspace — same layout and behaviour as the HSE Observation close-out evidence dialog.
+    def _aud_closeout_dialog(self, finding_id, on_change=None, mode="submit"):
+        """Audit close-out workspace.
 
-        Observation / finding detail and corrective action(s) on top, then ONE equal card per corrective
-        action in a 2-column grid. Each card previews the attached evidence, has an Attach button and a
-        Review & Approve button. Progress % = approved corrective actions / total; at 100% the finding closes.
+        mode:
+          - "submit"  : responsible person attaches evidence, Save & Work Later, Submit for Review
+          - "review"  : reviewer reviews each action (separate Review button) then Submit for Approval
+          - "approve" : final approver performs Approve Close-out
+        Progress % shows evidence completion while drafting, then approval progress after submit.
         """
         f = db.fetchone(
             """SELECT f.*, a.number AS audit_number, a.audit_type, a.audit_date, a.location,
@@ -14619,11 +14782,22 @@ class MainWindow(QMainWindow):
 
         def update_progress(prog):
             pct, total, done = prog["pct"], prog["total"], prog["approved"]
+            evidenced = prog.get("evidenced", done)
+            co = safe(prog["finding"]["closeout_status"]) if prog.get("finding") is not None else ""
             if prog["closed"]:
                 progress_label.setText(f"Close-out progress: 100%  |  {done} of {total} corrective actions approved  |  FINDING CLOSED")
                 progress_label.setStyleSheet("font-weight:800;color:#14532d;padding:7px;background:#DCFCE7;border:1px solid #166534;border-radius:4px;")
+            elif mode == "submit" and co.casefold() not in ("submitted for review", "pending approval"):
+                progress_label.setText(
+                    f"Evidence progress: {pct}%  |  {evidenced} of {total} corrective actions have evidence  |  "
+                    f"{total - evidenced} remaining  |  Status: {co or 'Open'}"
+                )
+                progress_label.setStyleSheet("font-weight:800;color:#061018;padding:7px;background:#E8F1FB;border:1px solid #64748b;border-radius:4px;")
             else:
-                progress_label.setText(f"Close-out progress: {pct}%  |  {done} of {total} corrective actions approved  |  {total - done} remaining")
+                progress_label.setText(
+                    f"Close-out progress: {pct}%  |  {done} of {total} corrective actions approved  |  "
+                    f"{total - done} remaining  |  Status: {co or 'Open'}"
+                )
                 progress_label.setStyleSheet("font-weight:800;color:#061018;padding:7px;background:#E8F1FB;border:1px solid #64748b;border-radius:4px;")
 
         def notify():
@@ -14846,8 +15020,11 @@ class MainWindow(QMainWindow):
                     st_text = "Review: REJECTED — " + (act["remark"] or "attach new evidence and resubmit")
                     st_style = "color:#7f1d1d;font-weight:900;"
                 elif status == AUD_ACTION_PENDING:
-                    st_text = "Review: Pending — use Review & Approve"
+                    st_text = "Review: Pending — waiting for reviewer"
                     st_style = "color:#92400e;font-weight:800;"
+                elif status == AUD_ACTION_DRAFT:
+                    st_text = "Evidence saved (Draft) — Submit for Review when ready"
+                    st_style = "color:#0f4c81;font-weight:800;"
                 else:
                     st_text = "Review: Attach evidence to begin"
                     st_style = "color:#334155;font-weight:800;"
@@ -14863,8 +15040,14 @@ class MainWindow(QMainWindow):
                 for b in (attach_b, view_b, del_b):
                     b.setMinimumHeight(34)
                     b.setStyleSheet(blue_btn)
-                attach_b.setEnabled(not locked)
-                del_b.setEnabled(not locked and bool(rows))
+                co_now = safe(prog["finding"]["closeout_status"]).casefold()
+                can_edit = (mode == "submit") and (not locked) and co_now not in ("pending approval", "closed", "approved")
+                if status == AUD_ACTION_REJECTED and mode == "submit" and not locked:
+                    can_edit = True
+                if co_now == "submitted for review" and status != AUD_ACTION_REJECTED:
+                    can_edit = False
+                attach_b.setEnabled(can_edit)
+                del_b.setEnabled(can_edit and bool(rows) and status != AUD_ACTION_APPROVED)
                 view_b.setEnabled(bool(rows))
                 attach_b.clicked.connect(lambda checked=False, k=n: attach(k))
                 view_b.clicked.connect(lambda checked=False, k=n: view_files(k))
@@ -14872,25 +15055,127 @@ class MainWindow(QMainWindow):
                 btn_row.addWidget(attach_b); btn_row.addWidget(view_b); btn_row.addWidget(del_b)
                 cl.addLayout(btn_row)
 
-                review_b = QPushButton("Review && Approve")
-                review_b.setMinimumHeight(36)
-                review_b.setStyleSheet(green_btn)
-                review_b.setEnabled(not locked and status == AUD_ACTION_PENDING)
-                review_b.clicked.connect(lambda checked=False, k=n: review_dialog(k))
-                cl.addWidget(review_b)
+                if mode in ("review", "approve"):
+                    review_b = QPushButton("Review")
+                    review_b.setMinimumHeight(36)
+                    review_b.setStyleSheet(green_btn)
+                    review_b.setEnabled(not locked and status == AUD_ACTION_PENDING and mode == "review")
+                    review_b.clicked.connect(lambda checked=False, k=n: review_dialog(k))
+                    cl.addWidget(review_b)
                 cards_grid.addWidget(card, i // 2, i % 2)
 
         controls = QHBoxLayout()
-        hint = QLabel("Attach evidence to each corrective action, then Review & Approve it. "
-                      "The finding closes automatically when 100% of corrective actions are approved.")
+        if mode == "submit":
+            hint = QLabel("Attach evidence to each corrective action. Save & Work Later keeps progress %. "
+                          "Submit for Review sends the close-out to the Review and Approve tab.")
+        elif mode == "review":
+            hint = QLabel("Review each corrective action (Review button). When all are reviewed, "
+                          "use Submit for Approval so the final approver can close the finding.")
+        else:
+            hint = QLabel("Final approval stage. Confirm the reviewed evidence and Approve Close-out.")
         hint.setWordWrap(True)
         hint.setStyleSheet("color:#334155;font-weight:600;")
-        close_btn = QPushButton("Close")
-        close_btn.setMinimumHeight(40)
         controls.addWidget(hint, 1)
+
+        save_later_btn = QPushButton("Save & Work Later")
+        submit_review_btn = QPushButton("Submit for Review")
+        submit_approval_btn = QPushButton("Submit for Approval")
+        approve_final_btn = QPushButton("Approve Close-out")
+        close_btn = QPushButton("Close")
+        for b in (save_later_btn, submit_review_btn, submit_approval_btn, approve_final_btn, close_btn):
+            b.setMinimumHeight(40)
+
+        def do_save_later():
+            try:
+                prog = aud_recalc_closeout(finding_id)
+            except Exception as exc:
+                logging.exception("save later")
+                QMessageBox.critical(dialog, "Save Failed", str(exc)); return
+            update_progress(prog)
+            build_cards()
+            notify()
+            QMessageBox.information(
+                dialog, "Saved",
+                f"Close-out progress saved: {prog['pct']}% "
+                f"({prog.get('evidenced', prog['approved'])}/{prog['total']} actions with evidence).\n"
+                "You can return later to continue or Submit for Review."
+            )
+
+        def do_submit_review():
+            who = submitter_box.text().strip()
+            try:
+                prog = aud_submit_finding_for_review(finding_id, who)
+            except ValueError as exc:
+                QMessageBox.warning(dialog, "Submit for Review", str(exc)); return
+            except Exception as exc:
+                logging.exception("submit for review")
+                QMessageBox.critical(dialog, "Submit Failed", str(exc)); return
+            update_progress(prog)
+            build_cards()
+            notify()
+            QMessageBox.information(
+                dialog, "Submitted for Review",
+                "Close-out submitted. It is now available on the Review and Approve tab."
+            )
+            dialog.accept()
+
+        def do_submit_approval():
+            who = submitter_box.text().strip()
+            try:
+                prog = aud_submit_finding_for_approval(finding_id, who)
+            except ValueError as exc:
+                QMessageBox.warning(dialog, "Submit for Approval", str(exc)); return
+            except Exception as exc:
+                logging.exception("submit for approval")
+                QMessageBox.critical(dialog, "Submit Failed", str(exc)); return
+            update_progress(prog)
+            build_cards()
+            notify()
+            QMessageBox.information(dialog, "Submitted for Approval", "Finding sent for final approval.")
+            dialog.accept()
+
+        def do_final_approve():
+            who = submitter_box.text().strip()
+            try:
+                prog = aud_final_approve_finding(finding_id, who)
+            except ValueError as exc:
+                QMessageBox.warning(dialog, "Approve Close-out", str(exc)); return
+            except Exception as exc:
+                logging.exception("final approve")
+                QMessageBox.critical(dialog, "Approve Failed", str(exc)); return
+            update_progress(prog)
+            build_cards()
+            notify()
+            QMessageBox.information(dialog, "Approved", "Finding close-out approved and closed.")
+            dialog.accept()
+
+        save_later_btn.setStyleSheet(blue_btn)
+        submit_review_btn.setStyleSheet(green_btn)
+        submit_approval_btn.setStyleSheet(green_btn)
+        approve_final_btn.setStyleSheet(green_btn)
+        save_later_btn.clicked.connect(do_save_later)
+        submit_review_btn.clicked.connect(do_submit_review)
+        submit_approval_btn.clicked.connect(do_submit_approval)
+        approve_final_btn.clicked.connect(do_final_approve)
+        close_btn.clicked.connect(dialog.reject)
+
+        if mode == "submit":
+            controls.addWidget(save_later_btn)
+            controls.addWidget(submit_review_btn)
+        elif mode == "review":
+            controls.addWidget(submit_approval_btn)
+        elif mode == "approve":
+            controls.addWidget(approve_final_btn)
         controls.addWidget(close_btn)
         outer.addLayout(controls)
-        close_btn.clicked.connect(dialog.reject)
+
+        if mode == "review":
+            submitter_box.setPlaceholderText("Reviewer name / ID")
+        elif mode == "approve":
+            submitter_box.setPlaceholderText("Approver name / ID")
+        else:
+            submitter_box.setPlaceholderText("Submitted by (name / ID)")
+
         build_cards()
         dialog.exec()
 
@@ -15243,7 +15528,9 @@ class MainWindow(QMainWindow):
                     ctx["refresh_findings_register"]()
                 if "refresh_summary" in ctx:
                     ctx["refresh_summary"]()
-            self._aud_closeout_dialog(int(fid), on_change=after)
+                if "refresh_review_approve" in ctx:
+                    ctx["refresh_review_approve"]()
+            self._aud_closeout_dialog(int(fid), on_change=after, mode="submit")
 
         audit_table.cellClicked.connect(on_audit_clicked)
         audit_table.cellDoubleClicked.connect(on_audit_clicked)
@@ -15252,6 +15539,140 @@ class MainWindow(QMainWindow):
         search.textChanged.connect(lambda *_: load_audits())
         ctx["refresh_closeout_section"] = load_audits
         load_audits()
+        return tab
+
+
+    def _aud_build_review_approve_section(self, ctx):
+        """Review and Approve tab — findings submitted for close-out review / final approval."""
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        intro = QLabel(
+            "Review and Approve — close-outs that have been submitted from the Close Out workspace. "
+            "Reviewers open a finding, review each corrective action, then Submit for Approval. "
+            "Approvers open Pending Approval findings and Approve Close-out. "
+            "Approved findings appear as Closed in the Close Out register."
+        )
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+
+        filter_row = QHBoxLayout()
+        search = QLineEdit(); search.setPlaceholderText("Search audit no., finding no., responsible, status…")
+        stage = QComboBox(); stage.addItems([
+            "All open for review/approval", "Submitted for Review", "Pending Approval", "Returned"
+        ])
+        filter_row.addWidget(search, 1); filter_row.addWidget(stage)
+        lay.addLayout(filter_row)
+
+        table = self._aud_table([
+            "Audit No.", "Finding No.", "Observation / Finding", "Corrective Action",
+            "Responsible", "Progress %", "Close-out Status", "Submitted By", "Submitted At"
+        ])
+        self._aud_readonly(table)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        lay.addWidget(table, 1)
+
+        btn_row = QHBoxLayout()
+        open_review_btn = QPushButton("Open for Review")
+        open_approve_btn = QPushButton("Open for Approval")
+        refresh_btn = QPushButton("Refresh")
+        for b in (open_review_btn, open_approve_btn, refresh_btn):
+            b.setMinimumHeight(36)
+        open_review_btn.setStyleSheet("font-weight:bold;background:#0f4c81;color:white;")
+        open_approve_btn.setStyleSheet("font-weight:bold;background:#166534;color:white;")
+        btn_row.addWidget(open_review_btn); btn_row.addWidget(open_approve_btn)
+        btn_row.addStretch(1); btn_row.addWidget(refresh_btn)
+        lay.addLayout(btn_row)
+
+        def rows_for_queue():
+            sql = (
+                "SELECT f.*, a.number AS audit_number FROM aud_findings f "
+                "JOIN audits a ON a.id=f.audit_id "
+                "WHERE COALESCE(a.aud_ver,0)=2 "
+                "AND lower(trim(COALESCE(f.closeout_status,''))) IN "
+                "('submitted for review','pending approval','returned','pending review') "
+                "ORDER BY f.closeout_submitted_at DESC, f.id DESC"
+            )
+            return db.fetchall(sql)
+
+        def load():
+            needle = search.text().strip().casefold()
+            want = stage.currentText()
+            data = []
+            for f in rows_for_queue():
+                st = safe(f["closeout_status"])
+                st_key = st.casefold()
+                if want == "Submitted for Review" and st_key not in ("submitted for review", "pending review"):
+                    continue
+                if want == "Pending Approval" and st_key != "pending approval":
+                    continue
+                if want == "Returned" and st_key != "returned":
+                    continue
+                obs = safe(f["observation_text"]) or safe(f["evidence"]) or safe(f["checklist_pts"])
+                action = safe(f["corrective_action"])
+                blob = " ".join([
+                    safe(f["audit_number"]), safe(f["finding_no"]), obs, action,
+                    safe(f["responsible"]), st, safe(f["closeout_submitted_by"])
+                ]).casefold()
+                if needle and needle not in blob:
+                    continue
+                try:
+                    pct = int(f["closeout_pct"] or 0)
+                except Exception:
+                    pct = 0
+                data.append((f, obs, action, pct, st))
+            table.setRowCount(len(data))
+            for i, (f, obs, action, pct, st) in enumerate(data):
+                vals = [
+                    safe(f["audit_number"]), safe(f["finding_no"]), obs, action,
+                    safe(f["responsible"]), f"{pct}%", st,
+                    safe(f["closeout_submitted_by"]), safe(f["closeout_submitted_at"])[:19]
+                ]
+                for c, v in enumerate(vals):
+                    table.setItem(i, c, self._aud_item(v, f["id"]))
+            table.resizeRowsToContents()
+
+        def selected_id():
+            r = table.currentRow()
+            item = table.item(r, 0) if r >= 0 else None
+            return int(item.data(Qt.ItemDataRole.UserRole)) if item and item.data(Qt.ItemDataRole.UserRole) else None
+
+        def open_mode(mode_name):
+            fid = selected_id()
+            if not fid:
+                QMessageBox.information(tab, "Select Finding", "Select a finding row first.")
+                return
+            row = db.fetchone("SELECT closeout_status FROM aud_findings WHERE id=?", (fid,))
+            st = safe(row["closeout_status"]).casefold() if row else ""
+            if mode_name == "review" and st not in ("submitted for review", "pending review", "returned"):
+                QMessageBox.information(
+                    tab, "Review",
+                    "Only findings with status Submitted for Review (or Returned) can be opened for review."
+                )
+                return
+            if mode_name == "approve" and st != "pending approval":
+                QMessageBox.information(
+                    tab, "Approval",
+                    "Only findings with status Pending Approval can be opened for final approval."
+                )
+                return
+            def after():
+                load()
+                if "refresh_closeout_section" in ctx:
+                    ctx["refresh_closeout_section"]()
+                if "refresh_findings_register" in ctx:
+                    ctx["refresh_findings_register"]()
+                if "refresh_summary" in ctx:
+                    ctx["refresh_summary"]()
+            self._aud_closeout_dialog(fid, on_change=after, mode=mode_name)
+
+        open_review_btn.clicked.connect(lambda: open_mode("review"))
+        open_approve_btn.clicked.connect(lambda: open_mode("approve"))
+        table.cellDoubleClicked.connect(lambda *_: open_mode("review"))
+        search.textChanged.connect(lambda *_: load())
+        stage.currentTextChanged.connect(lambda *_: load())
+        refresh_btn.clicked.connect(load)
+        ctx["refresh_review_approve"] = load
+        load()
         return tab
 
 
