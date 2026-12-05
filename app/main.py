@@ -797,6 +797,7 @@ class Database:
             "closeout_approved_by": "TEXT DEFAULT ''",
             "closeout_approved_at": "TEXT DEFAULT ''",
             "observation_text": "TEXT DEFAULT ''",
+            "closeout_pct": "INTEGER DEFAULT 0",
         }.items():
             if _col not in _af_cols:
                 self.conn.execute(f"ALTER TABLE aud_findings ADD COLUMN {_col} {_definition}")
@@ -809,6 +810,17 @@ class Database:
             uploaded_at TEXT DEFAULT '',
             FOREIGN KEY(finding_id) REFERENCES aud_findings(id) ON DELETE CASCADE
         )""")
+        # Per-corrective-action close-out evidence review (additive; Audit module only).
+        _afa_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(aud_finding_attachments)").fetchall()}
+        for _col, _definition in {
+            "action_index": "INTEGER DEFAULT 0",
+            "review_status": "TEXT DEFAULT 'Pending Review'",
+            "reviewed_by": "TEXT DEFAULT ''",
+            "reviewed_at": "TEXT DEFAULT ''",
+            "review_comments": "TEXT DEFAULT ''",
+        }.items():
+            if _col not in _afa_cols:
+                self.conn.execute(f"ALTER TABLE aud_finding_attachments ADD COLUMN {_col} {_definition}")
 
         self.conn.commit()
 
@@ -4554,9 +4566,302 @@ def aud_procedure_library():
         _AUD_LIBRARY_CACHE.update(audit_procedure_library())
     return _AUD_LIBRARY_CACHE
 
+# ------------------------------------------------------------------
+# PROFESSIONAL ISO 45001:2018 / ISO 14001:2015 AUDIT CHECKLIST LIBRARY
+# One row per document / record / verification point, per clause and sub-clause.
+#   D = Documented information to MAINTAIN (document)
+#   R = Documented information to RETAIN (record)
+#   V = Other evidence to VERIFY (interview / site observation)
+# ------------------------------------------------------------------
+AUD_ISO_KIND_LABEL = {"D": "Document", "R": "Record", "V": "Verify"}
+
+AUD_PRO_ISO_CHECKLISTS = {
+    "ISO 45001": [
+        ("4", "4.1 Context of the organization", [
+            ("D", "Register of internal and external issues (SWOT / PESTLE), approved and reviewed at planned intervals"),
+            ("D", "Climate change determined as a relevant or non-relevant issue (ISO 45001:2018/Amd 1:2024)"),
+            ("R", "Link between the issues register, the risk and opportunity register and management review inputs"),
+        ]),
+        ("4", "4.2 Needs and expectations of workers and interested parties", [
+            ("D", "Interested parties register with their needs and expectations (workers, contractors, client, regulators)"),
+            ("D", "Determination of which needs and expectations become legal and other requirements"),
+            ("V", "Climate-related requirements of interested parties considered where relevant (Amd 1:2024)"),
+        ]),
+        ("4", "4.3 Scope of the OH&S management system", [
+            ("D", "Documented scope statement covering activities, sites, products, services and contractors"),
+            ("V", "Any exclusion is justified and does not affect OH&S performance or legal compliance"),
+        ]),
+        ("4", "4.4 OH&S management system", [
+            ("D", "Process map showing the OH&S processes and their interactions"),
+            ("D", "Management system manual or procedure index and master list of procedures"),
+            ("V", "Processes are established, implemented, maintained and continually improved"),
+        ]),
+        ("5", "5.1 Leadership and commitment", [
+            ("R", "Management meeting minutes showing OH&S discussions and decisions"),
+            ("R", "Resource and budget approvals for OH&S (manpower, PPE, equipment, training)"),
+            ("R", "Site tour and safety walk records; management attendance at incident reviews"),
+            ("V", "Interview with top management on accountability, policy and stop-work support"),
+        ]),
+        ("5", "5.2 OH&S policy", [
+            ("D", "OH&S policy signed and dated by top management and appropriate to the organization"),
+            ("V", "Policy is communicated, displayed and available to workers, contractors and interested parties"),
+            ("V", "Workers can explain the policy and its relevance to their work"),
+            ("R", "Policy review date and revision record"),
+        ]),
+        ("5", "5.3 Roles, responsibilities and authorities", [
+            ("D", "Organization chart and job descriptions stating OH&S responsibilities"),
+            ("R", "Appointment letters (management representative, safety committee, ERT, first aiders)"),
+            ("V", "Workers understand their authority, including stop-work authority and the right to report"),
+        ]),
+        ("5", "5.4 Consultation and participation of workers", [
+            ("D", "Consultation and participation procedure"),
+            ("R", "Safety committee meeting minutes (MOM) with action tracking"),
+            ("R", "Worker consultation on hazard identification, risk assessment, incident investigation, policy and objectives"),
+            ("R", "Participation of non-managerial workers (representatives, toolbox talks, suggestions)"),
+            ("V", "Safety suggestion and hazard reporting system is working and feedback is given to workers"),
+        ]),
+        ("6", "6.1.1 Actions to address risks and opportunities (general)", [
+            ("D", "Risk and opportunity register linked to context, interested parties, hazards and legal requirements"),
+            ("R", "Evidence that identified actions are planned and integrated into the OH&S management system"),
+        ]),
+        ("6", "6.1.2.1 Hazard identification", [
+            ("D", "Hazard identification procedure"),
+            ("R", "HIRA, JSA and task risk assessments for routine and non-routine activities"),
+            ("V", "Assessments cover contractors, visitors, emergencies, human factors, change, ergonomic and psychosocial hazards"),
+        ]),
+        ("6", "6.1.2.2 Assessment of OH&S risks", [
+            ("D", "Risk assessment methodology and risk matrix"),
+            ("R", "Risk register with controls selected using the hierarchy of controls"),
+            ("R", "Risk assessment reviews after incidents, changes or at planned intervals"),
+        ]),
+        ("6", "6.1.2.3 Assessment of OH&S opportunities", [
+            ("R", "Opportunity register (e.g. ergonomic improvements, automation, wellbeing) with decisions taken"),
+        ]),
+        ("6", "6.1.3 Legal requirements and other requirements", [
+            ("D", "Legal and other requirements register (Qatar Labour Law, QatarEnergy HSE standards, client requirements)"),
+            ("R", "Legal register update records with the update frequency defined"),
+            ("V", "Legal requirements are communicated and applied in the operation"),
+        ]),
+        ("6", "6.1.4 Planning action", [
+            ("R", "Action plans addressing risks, opportunities, legal requirements and emergency situations"),
+            ("V", "Actions are integrated into the management system and their effectiveness is evaluated"),
+        ]),
+        ("6", "6.2 OH&S objectives and planning to achieve them", [
+            ("R", "Measurable OH&S objectives and targets consistent with the OH&S policy"),
+            ("R", "Action plans stating what, resources, who, when and how results are evaluated"),
+            ("R", "Progress monitoring of objectives with KPIs, communicated to workers"),
+        ]),
+        ("7", "7.1 Resources", [
+            ("R", "Budget, manpower plan, PPE issue, equipment and facility provision records"),
+        ]),
+        ("7", "7.2 Competence", [
+            ("D", "Competence matrix and training needs analysis"),
+            ("R", "Training records and certificates (crane operator, rigger, gas tester, working at height, first aid)"),
+            ("R", "Operator licences, authorisations and medical fitness records"),
+            ("R", "Training effectiveness evaluation records"),
+        ]),
+        ("7", "7.3 Awareness", [
+            ("R", "Induction and toolbox talk (TBT) attendance records"),
+            ("V", "Workers know the policy, hazards, incident reporting and their right to remove themselves from danger"),
+        ]),
+        ("7", "7.4 Communication", [
+            ("D", "Communication procedure and matrix (internal, external, contractors, visitors)"),
+            ("R", "Safety alerts, notice boards, bulletins and stakeholder correspondence"),
+        ]),
+        ("7", "7.5 Documented information", [
+            ("D", "Document control procedure, master document list and records register"),
+            ("V", "Version control, access control and retention periods are applied"),
+            ("V", "Obsolete documents are removed or identified at points of use"),
+        ]),
+        ("8", "8.1.1 Operational planning and control (general)", [
+            ("D", "SOPs and method statements for key activities"),
+            ("R", "Permit to work (PTW) records: hot work, confined space, excavation, working at height, LOTO"),
+            ("R", "Lifting plans, crane and lifting accessory inspection and certification records"),
+            ("V", "Operational controls are implemented on site as planned"),
+        ]),
+        ("8", "8.1.2 Eliminating hazards and reducing OH&S risks", [
+            ("R", "Evidence of the hierarchy of controls applied (eliminate, substitute, engineer, administer, PPE)"),
+        ]),
+        ("8", "8.1.3 Management of change", [
+            ("D", "Management of change (MOC) procedure"),
+            ("R", "MOC forms with risk assessment and approvals (equipment, process, personnel, legal changes)"),
+        ]),
+        ("8", "8.1.4 Procurement, contractors and outsourcing", [
+            ("D", "Procurement and contractor management procedure"),
+            ("R", "Contractor prequalification and HSE evaluation records"),
+            ("R", "Contractor induction, HSE plan, interface / bridging documents and performance reviews"),
+            ("V", "Contractor workers are trained, competent and equipped; outsourced functions are controlled"),
+        ]),
+        ("8", "8.2 Emergency preparedness and response", [
+            ("D", "Emergency response plan (fire, medical, spill, rescue, severe weather, crane collapse)"),
+            ("R", "Drill and mock exercise records with debrief and actions"),
+            ("R", "First aid, fire extinguisher, eyewash and emergency equipment inspection records"),
+            ("R", "Assembly points, ERT training and emergency contact list"),
+            ("V", "Emergency equipment is available and workers know what to do"),
+        ]),
+        ("9", "9.1.1 Monitoring, measurement, analysis and evaluation", [
+            ("R", "Inspection records and leading / lagging KPIs (TRIR, LTIFR, near misses)"),
+            ("R", "Occupational health monitoring (noise, dust, air quality, heat stress) and health surveillance"),
+            ("R", "Calibration records for monitoring equipment (gas detectors, sound level meters)"),
+        ]),
+        ("9", "9.1.2 Evaluation of compliance", [
+            ("R", "Compliance evaluation against legal and other requirements with frequency and corrective actions"),
+        ]),
+        ("9", "9.2 Internal audit", [
+            ("D", "Internal audit procedure"),
+            ("R", "Annual audit programme, audit plans, checklists, reports and NCRs"),
+            ("R", "Auditor competence and independence records"),
+            ("R", "Audit results reported to relevant management"),
+        ]),
+        ("9", "9.3 Management review", [
+            ("R", "Minutes: previous actions, changes in issues, legal requirements, objectives, incident and audit data"),
+            ("R", "Minutes: consultation, risks and opportunities, compliance, resources and communications"),
+            ("R", "Outputs: decisions on improvement, resources, changes and objectives"),
+        ]),
+        ("10", "10.1 Improvement (general)", [
+            ("V", "Opportunities for improvement are determined and actions are implemented"),
+        ]),
+        ("10", "10.2 Incident, nonconformity and corrective action", [
+            ("D", "Incident investigation and corrective action procedure"),
+            ("R", "Incident reports, root cause analysis (RCA) and investigation records"),
+            ("R", "Corrective and preventive actions (CAPA) with effectiveness review"),
+            ("R", "Worker participation in investigations; near-miss and unsafe act / condition (UA/UC) trend"),
+        ]),
+        ("10", "10.3 Continual improvement", [
+            ("R", "Improvement initiatives, audit trends and management review outputs"),
+        ]),
+    ],
+    "ISO 14001": [
+        ("4", "4.1 Context of the organization", [
+            ("D", "Register of internal and external issues affecting the EMS, including environmental conditions"),
+            ("D", "Climate change determined as a relevant or non-relevant issue (ISO 14001:2015/Amd 1:2024)"),
+        ]),
+        ("4", "4.2 Needs and expectations of interested parties", [
+            ("D", "Interested parties register with needs, expectations and resulting compliance obligations"),
+            ("V", "Climate-related requirements of interested parties considered where relevant (Amd 1:2024)"),
+        ]),
+        ("4", "4.3 Scope of the environmental management system", [
+            ("D", "Documented scope statement covering site, activities, products and services"),
+            ("V", "Scope considers issues, compliance obligations and the organization's authority and control"),
+        ]),
+        ("4", "4.4 Environmental management system", [
+            ("D", "Process map and interactions of EMS processes"),
+            ("V", "EMS is established, implemented, maintained and continually improved"),
+        ]),
+        ("5", "5.1 Leadership and commitment", [
+            ("R", "Management meeting minutes, resource allocation and environmental performance reviews"),
+            ("V", "Interview with top management on accountability and integration of the EMS into business processes"),
+        ]),
+        ("5", "5.2 Environmental policy", [
+            ("D", "Signed and dated policy with commitments to pollution prevention, compliance obligations and improvement"),
+            ("V", "Policy is communicated within the organization and available to interested parties"),
+        ]),
+        ("5", "5.3 Roles, responsibilities and authorities", [
+            ("D", "Organization chart and job descriptions stating environmental responsibilities"),
+            ("R", "Appointment of the environmental / EMS management representative"),
+        ]),
+        ("6", "6.1.1 Actions to address risks and opportunities (general)", [
+            ("D", "Risk and opportunity register (from aspects, compliance obligations and context)"),
+        ]),
+        ("6", "6.1.2 Environmental aspects", [
+            ("D", "Procedure for identifying environmental aspects and impacts"),
+            ("R", "Aspects and impacts register (normal, abnormal, emergency conditions) with life cycle perspective"),
+            ("R", "Significance criteria and list of significant environmental aspects"),
+            ("V", "Aspects are reviewed after changes, new activities or incidents"),
+        ]),
+        ("6", "6.1.3 Compliance obligations", [
+            ("D", "Legal and other requirements register (Qatar MME regulations, QatarEnergy standards, permits)"),
+            ("R", "Environmental permits, consents and update records"),
+            ("V", "Compliance obligations are linked to the organization's aspects and activities"),
+        ]),
+        ("6", "6.1.4 Planning action", [
+            ("R", "Plans addressing significant aspects, compliance obligations, risks and opportunities"),
+            ("V", "Actions are integrated into EMS processes and their effectiveness is evaluated"),
+        ]),
+        ("6", "6.2 Environmental objectives and planning to achieve them", [
+            ("R", "Measurable environmental objectives with action plans (what, resources, who, when, evaluation)"),
+            ("R", "Progress tracking of environmental objectives"),
+            ("V", "Objectives are consistent with the policy and take significant aspects into account"),
+        ]),
+        ("7", "7.1 Resources", [
+            ("R", "Resource provision records for establishing, implementing and improving the EMS"),
+        ]),
+        ("7", "7.2 Competence", [
+            ("D", "Competence matrix and training needs analysis for roles affecting environmental performance"),
+            ("R", "Training records and certificates (waste handling, spill response, chemical handling)"),
+        ]),
+        ("7", "7.3 Awareness", [
+            ("R", "Environmental awareness induction and toolbox talk records"),
+            ("V", "Personnel know the policy, significant aspects and the consequences of not conforming"),
+        ]),
+        ("7", "7.4 Communication", [
+            ("D", "Internal and external communication procedure"),
+            ("R", "Records of communications, complaints and regulatory correspondence"),
+        ]),
+        ("7", "7.5 Documented information", [
+            ("D", "Document control procedure, master document list and records register"),
+            ("V", "Document control is applied (versions, access, retention, obsolete documents)"),
+        ]),
+        ("8", "8.1 Operational planning and control", [
+            ("D", "SOPs for significant aspects (waste, chemicals, fuel, emissions, effluent)"),
+            ("R", "Waste manifests, transfer notes and licensed waste contractor records"),
+            ("R", "Hazardous material inventory, SDS and spill logs"),
+            ("R", "Procurement criteria with environmental requirements; contractor and supplier controls"),
+            ("D", "Life cycle controls (design, delivery, use and end-of-life treatment)"),
+            ("V", "Bunds, spill kits, waste segregation and labelling are in place on site"),
+        ]),
+        ("8", "8.2 Emergency preparedness and response", [
+            ("D", "Environmental emergency plans (spills, leaks, fire, runoff)"),
+            ("R", "Spill drill records and spill kit inspection records"),
+            ("V", "Personnel are trained and know the plan"),
+        ]),
+        ("9", "9.1.1 Monitoring, measurement, analysis and evaluation", [
+            ("R", "Monitoring of significant aspects (emissions, effluent, noise, waste, water, energy, fuel)"),
+            ("R", "Calibration records for monitoring equipment"),
+            ("R", "KPI trend analysis of environmental performance"),
+        ]),
+        ("9", "9.1.2 Evaluation of compliance", [
+            ("R", "Compliance evaluation, permit compliance and regulatory inspection outcomes with corrective actions"),
+        ]),
+        ("9", "9.2 Internal audit", [
+            ("D", "Internal audit procedure"),
+            ("R", "Audit programme, plans, reports, NCRs and auditor competence records"),
+        ]),
+        ("9", "9.3 Management review", [
+            ("R", "Minutes: previous actions, changes in issues and compliance obligations, aspects, objectives, trends"),
+            ("R", "Minutes: audit results, interested party communications, resources, risks and opportunities"),
+            ("R", "Outputs and decisions of the management review"),
+        ]),
+        ("10", "10.1 Improvement (general)", [
+            ("V", "Opportunities for improvement are determined and actions selected and implemented"),
+        ]),
+        ("10", "10.2 Nonconformity and corrective action", [
+            ("D", "Nonconformity and corrective action procedure"),
+            ("R", "Environmental incident reports, root cause analysis and corrective actions"),
+            ("R", "Effectiveness review of corrective actions"),
+        ]),
+        ("10", "10.3 Continual improvement", [
+            ("R", "Evidence of continual improvement (reduced consumption, waste and emissions)"),
+        ]),
+    ],
+}
+
+
 def aud_iso_standard_checklist(standard):
     """Return an ordered working checklist for the selected ISO management-system standard."""
     standard = safe(standard).strip()
+    if standard in AUD_PRO_ISO_CHECKLISTS:
+        # Professional clause / sub-clause checklist: one row per document, record or verification point.
+        pro_rows = []
+        for clause_no, sub_clause, items in AUD_PRO_ISO_CHECKLISTS[standard]:
+            for kind, text in items:
+                pro_rows.append({
+                    "clause_sno": clause_no,
+                    "sub_clause": sub_clause,
+                    "checklist_pts": f"{AUD_ISO_KIND_LABEL[kind]}: {text}",
+                    "procedure": standard,
+                })
+        return pro_rows
     if standard == "ISO 9001":
         clauses = {
             "4": ["4.1 Understanding the organization and its context",
@@ -5024,6 +5329,230 @@ def aud_reject_closeout(finding_id, reviewer, comments=""):
         ("Open", "Open", merged, aud_ts(), finding_id)
     )
     return True
+
+
+# ------------------------------------------------------------
+# Audit finding close-out: per-corrective-action evidence, review/approval and % progress.
+# Audit module only. Mirrors the HSE Observation close-out evidence workflow:
+#   attach evidence per corrective action -> Review & Approve -> % -> 100% = Closed.
+# ------------------------------------------------------------
+AUD_ACTION_NO_EVIDENCE = "No Evidence"
+AUD_ACTION_PENDING = "Pending Review"
+AUD_ACTION_APPROVED = "Approved"
+AUD_ACTION_REJECTED = "Rejected"
+AUD_ACTION_SUPERSEDED = "Superseded"
+
+
+def aud_finding_actions(finding):
+    """Corrective actions of a finding as an ordered list (one close-out card each)."""
+    actions = parse_corrective_actions(safe(finding["corrective_action"]))
+    return actions or ["Corrective action to be defined"]
+
+
+def aud_finding_is_closed(finding):
+    try:
+        co = safe(finding["closeout_status"]).strip()
+    except Exception:
+        co = ""
+    return safe(finding["status"]).strip() == "Closed" or co in ("Closed", "Approved")
+
+
+def aud_status_with_pct(finding, status):
+    """Display helper: append the close-out percentage to an open status (e.g. 'In Progress (50%)')."""
+    st = safe(status)
+    if st.strip().casefold() in ("closed", "approved"):
+        return st
+    try:
+        pct = int(finding["closeout_pct"] or 0)
+    except Exception:
+        pct = 0
+    return f"{st} ({pct}%)" if pct > 0 else st
+
+
+def aud_closeout_progress(finding_id):
+    """Return the close-out state of a finding: per-action status/evidence and overall percentage."""
+    f = db.fetchone("SELECT * FROM aud_findings WHERE id=?", (finding_id,))
+    if not f:
+        raise ValueError("Finding not found.")
+    actions = aud_finding_actions(f)
+    closed = aud_finding_is_closed(f)
+    buckets = [[] for _ in actions]
+    for r in db.fetchall(
+        "SELECT * FROM aud_finding_attachments WHERE finding_id=? "
+        "AND lower(trim(COALESCE(review_status,''))) <> 'superseded' ORDER BY id", (finding_id,)
+    ):
+        try:
+            idx = int(r["action_index"] or 0)
+        except Exception:
+            idx = 0
+        if idx < 1 or idx > len(actions):
+            idx = 1  # legacy evidence (uploaded before per-action close-out) belongs to action 1
+        buckets[idx - 1].append(r)
+    out = []
+    for i, (text, rows) in enumerate(zip(actions, buckets), 1):
+        statuses = [safe(r["review_status"]).strip().casefold() for r in rows]
+        if closed:
+            status = AUD_ACTION_APPROVED
+        elif not rows:
+            status = AUD_ACTION_NO_EVIDENCE
+        elif "rejected" in statuses:
+            status = AUD_ACTION_REJECTED
+        elif any(s != "approved" for s in statuses):
+            status = AUD_ACTION_PENDING
+        else:
+            status = AUD_ACTION_APPROVED
+        reviewed = [r for r in rows if safe(r["reviewed_by"]).strip()]
+        last = reviewed[-1] if reviewed else None
+        out.append({
+            "index": i, "text": text, "status": status, "rows": rows,
+            "reviewed_by": safe(last["reviewed_by"]) if last else "",
+            "reviewed_at": safe(last["reviewed_at"]) if last else "",
+            "remark": safe(last["review_comments"]) if last else "",
+        })
+    total = len(out)
+    approved = sum(1 for a in out if a["status"] == AUD_ACTION_APPROVED)
+    pct = 100 if closed else (int(round(100.0 * approved / total)) if total else 0)
+    return {"finding": f, "actions": out, "total": total, "approved": approved, "pct": pct, "closed": closed}
+
+
+def aud_recalc_closeout(finding_id, reviewer=""):
+    """Recompute % complete and finding status. 100% of corrective actions approved => finding Closed."""
+    prog = aud_closeout_progress(finding_id)
+    if prog["closed"]:
+        return prog
+    f = prog["finding"]
+    acts = prog["actions"]
+    now = aud_ts()
+    any_pending = any(a["status"] == AUD_ACTION_PENDING for a in acts)
+    any_rejected = any(a["status"] == AUD_ACTION_REJECTED for a in acts)
+    any_evidence = any(a["rows"] for a in acts)
+    names = "; ".join(Path(safe(r["file_path"])).name for a in acts for r in a["rows"])
+    pct = prog["pct"]
+    if prog["total"] and pct >= 100:
+        who = safe(reviewer)
+        db.execute(
+            "UPDATE aud_findings SET closeout_status='Closed', status='Closed', closeout_pct=100, closeout_evidence=?, "
+            "closeout_approved_by=?, closeout_approved_at=?, updated_at=? WHERE id=?",
+            (names, who, now, now, finding_id))
+        capa_no = safe(f["capa_number"])
+        if capa_no:
+            capa = db.fetchone("SELECT * FROM capa WHERE number=?", (capa_no,))
+            if capa:
+                db.execute(
+                    "UPDATE capa SET status=?, approval_status=?, approved_by=?, approved_date=?, "
+                    "verification=?, action_status=? WHERE id=?",
+                    ("Closed", "Approved", who, today(),
+                     f"Closed via Audit finding {safe(f['finding_no'])} close-out (100% of corrective actions approved).",
+                     "CAPA Action Complete", capa["id"]))
+                try:
+                    sync_observation_from_capa(capa)
+                except Exception:
+                    logging.exception("Observation sync from CAPA after audit close-out failed")
+            try:
+                aud_sync_capa_stages(None, finding_id)
+            except Exception:
+                logging.exception("Audit stage sync after close-out failed")
+    else:
+        if any_pending:
+            co_status = "Submitted for Review"
+        elif any_rejected:
+            co_status = "Returned"
+        elif prog["approved"] > 0:
+            co_status = "In Progress"
+        else:
+            co_status = "Open"
+        db.execute(
+            "UPDATE aud_findings SET closeout_status=?, status=?, closeout_pct=?, closeout_evidence=?, updated_at=? WHERE id=?",
+            (co_status, "In Progress" if any_evidence else "Open", pct, names, now, finding_id))
+    return aud_closeout_progress(finding_id)
+
+
+def aud_add_action_evidence(finding_id, action_index, source_path, uploaded_by=""):
+    """Copy an evidence file into the attachment store and link it to one corrective action."""
+    source = Path(source_path)
+    if not source.is_file():
+        raise ValueError("Attachment file not found.")
+    prog = aud_closeout_progress(finding_id)
+    if prog["closed"]:
+        raise ValueError("This finding is already closed. Its evidence is read-only.")
+    action_index = int(action_index)
+    if action_index < 1 or action_index > prog["total"]:
+        raise ValueError("Corrective action not found.")
+    f = prog["finding"]
+    prefix = safe(f["finding_no"]) or f"FINDING-{finding_id}"
+    dest = ATTACH_DIR / f"{prefix}_A{action_index}_{source.name}"
+    counter = 1
+    while dest.exists():
+        dest = ATTACH_DIR / f"{prefix}_A{action_index}_{counter}_{source.name}"
+        counter += 1
+    shutil.copy2(source, dest)
+    now = aud_ts()
+    # Re-submission after a rejection supersedes the rejected files (kept for history, hidden from the cards).
+    for r in prog["actions"][action_index - 1]["rows"]:
+        if safe(r["review_status"]).strip().casefold() == "rejected":
+            db.execute("UPDATE aud_finding_attachments SET review_status=? WHERE id=?", (AUD_ACTION_SUPERSEDED, r["id"]))
+    db.execute(
+        "INSERT INTO aud_finding_attachments(finding_id,file_path,attachment_type,uploaded_by,uploaded_at,action_index,review_status) "
+        "VALUES(?,?,?,?,?,?,?)",
+        (finding_id, str(dest), "Close-out Evidence", safe(uploaded_by), now, action_index, AUD_ACTION_PENDING))
+    db.execute("UPDATE aud_findings SET closeout_submitted_by=?, closeout_submitted_at=? WHERE id=?",
+               (safe(uploaded_by), now, finding_id))
+    aud_recalc_closeout(finding_id)
+    return str(dest)
+
+
+def aud_delete_action_evidence(attachment_id):
+    r = db.fetchone("SELECT * FROM aud_finding_attachments WHERE id=?", (attachment_id,))
+    if not r:
+        return
+    finding_id = int(r["finding_id"])
+    f = db.fetchone("SELECT * FROM aud_findings WHERE id=?", (finding_id,))
+    if f and aud_finding_is_closed(f):
+        raise ValueError("This finding is already closed. Its evidence is read-only.")
+    if safe(r["review_status"]).strip().casefold() == "approved":
+        raise ValueError("Approved evidence cannot be deleted.")
+    db.execute("DELETE FROM aud_finding_attachments WHERE id=?", (attachment_id,))
+    path = safe(r["file_path"])
+    try:
+        still_used = db.fetchone("SELECT id FROM aud_finding_attachments WHERE file_path=?", (path,))
+        p = Path(path)
+        if path and not still_used and p.is_file() and Path(ATTACH_DIR).resolve() in p.resolve().parents:
+            p.unlink()
+    except Exception:
+        logging.exception("Unable to remove audit close-out evidence file")
+    aud_recalc_closeout(finding_id)
+
+
+def aud_review_action(finding_id, action_index, decision, reviewer, remark=""):
+    """Approve or reject the evidence awaiting review on ONE corrective action; then refresh the %."""
+    if decision not in (AUD_ACTION_APPROVED, AUD_ACTION_REJECTED):
+        raise ValueError("Decision must be Approved or Rejected.")
+    reviewer = safe(reviewer).strip()
+    remark = safe(remark).strip()
+    if not reviewer:
+        raise ValueError("Enter the reviewer name.")
+    if decision == AUD_ACTION_REJECTED and not remark:
+        raise ValueError("A remark is required when rejecting evidence.")
+    prog = aud_closeout_progress(finding_id)
+    if prog["closed"]:
+        raise ValueError("This finding is already closed.")
+    action_index = int(action_index)
+    if action_index < 1 or action_index > prog["total"]:
+        raise ValueError("Corrective action not found.")
+    act = prog["actions"][action_index - 1]
+    targets = [r for r in act["rows"] if safe(r["review_status"]).strip().casefold() not in ("approved", "rejected")]
+    if not targets:
+        raise ValueError("No evidence is awaiting review on this corrective action.")
+    now = aud_ts()
+    for r in targets:
+        db.execute(
+            "UPDATE aud_finding_attachments SET review_status=?, reviewed_by=?, reviewed_at=?, review_comments=? WHERE id=?",
+            (decision, reviewer, now, remark, r["id"]))
+    f = prog["finding"]
+    note = f"[{now[:10]}] Corrective Action {action_index} {decision.upper()} by {reviewer}" + (f" — {remark}" if remark else "")
+    merged = (safe(f["closeout_comments"]) + "\n" if safe(f["closeout_comments"]) else "") + note
+    db.execute("UPDATE aud_findings SET closeout_comments=?, updated_at=? WHERE id=?", (merged, now, finding_id))
+    return aud_recalc_closeout(finding_id, reviewer)
 
 
 def aud_summary_rows():
@@ -13422,7 +13951,7 @@ class MainWindow(QMainWindow):
 
         table = self._aud_table(AUD_CHECKLIST_HEADERS)
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        for ci, wd in enumerate([150, 170, 110, 80, 110, 260, 190, 210, 110, 110, 90, 100]):
+        for ci, wd in enumerate([150, 170, 110, 80, 170, 260, 190, 210, 110, 110, 90, 100]):
             table.setColumnWidth(ci, wd)
         lay.addWidget(table, 1)
 
@@ -13479,7 +14008,7 @@ class MainWindow(QMainWindow):
                              (6, "evidence"), (7, "corrective_action"), (8, "responsible")):
                 table.setItem(row, col, QTableWidgetItem(safe(rec.get(key))))
             if safe(rec.get("procedure")):
-                table.item(row, 5).setToolTip(f"Procedure: {safe(rec.get('procedure'))}")
+                table.item(row, 5).setToolTip(f"Procedure: {safe(rec.get('procedure'))}\n{safe(rec.get('checklist_pts'))}")
             table.setCellWidget(row, 9, self._aud_blank_date_edit(rec.get("target_date")))
             capa = QComboBox()
             capa.addItems(["No", "Yes"])
@@ -13907,7 +14436,7 @@ class MainWindow(QMainWindow):
                     obs, action,
                     safe(f["responsible"]) if "responsible" in f.keys() else "",
                     safe(f["target_date"]) if "target_date" in f.keys() else "",
-                    days_label, status,
+                    days_label, aud_status_with_pct(f, status),
                     safe(f["capa_number"]) if "capa_number" in f.keys() else "—",
                     safe(f["auditor_name"]) if "auditor_name" in f.keys() else (safe(f["audit_auditor"]) if "audit_auditor" in f.keys() else ""),
                 ]
@@ -13948,7 +14477,12 @@ class MainWindow(QMainWindow):
         return self._aud_build_findings_register(ctx)
 
     def _aud_closeout_dialog(self, finding_id, on_change=None):
-        """Simple observation-style close-out: details, attach evidence with preview, Submit / Review / Approve."""
+        """Audit close-out workspace — same layout and behaviour as the HSE Observation close-out evidence dialog.
+
+        Observation / finding detail and corrective action(s) on top, then ONE equal card per corrective
+        action in a 2-column grid. Each card previews the attached evidence, has an Attach button and a
+        Review & Approve button. Progress % = approved corrective actions / total; at 100% the finding closes.
+        """
         f = db.fetchone(
             """SELECT f.*, a.number AS audit_number, a.audit_type, a.audit_date, a.location,
                       a.auditor AS audit_auditor, a.auditee
@@ -13958,287 +14492,407 @@ class MainWindow(QMainWindow):
         if not f:
             QMessageBox.warning(self, "Finding", "The selected finding could not be found.")
             return
-        d = QDialog(self)
-        d.setWindowTitle(f"Close-out — {safe(f['finding_no'])} / {safe(f['audit_number'])}")
-        d.setWindowFlags(d.windowFlags() | Qt.WindowType.WindowMinMaxButtonsHint | Qt.WindowType.WindowCloseButtonHint)
-        d.setSizeGripEnabled(True)
-        d.setMinimumSize(700, 500)
-        try:
-            screen = QApplication.primaryScreen()
-            if screen:
-                area = screen.availableGeometry()
-                d.resize(min(int(area.width() * 0.72), area.width() - 30),
-                         min(int(area.height() * 0.82), area.height() - 30))
-            fit_dialog_to_desktop(d, 0.78, 0.84)
-        except Exception:
-            d.resize(900, 700)
-
-        root = QVBoxLayout(d)
-        root.setContentsMargins(12, 12, 12, 10)
-        scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QFrame.Shape.NoFrame)
-        body = QWidget(); lay = QVBoxLayout(body); lay.setSpacing(8)
-
-        title = QLabel(f"Close-out — {safe(f['finding_no'])}")
-        title.setStyleSheet("font-size:18px;font-weight:bold;color:#17365D;")
-        lay.addWidget(title)
-        meta = QLabel(
-            f"<b>Audit:</b> {safe(f['audit_number'])} &nbsp;|&nbsp; <b>Type:</b> {safe(f['audit_type'])} &nbsp;|&nbsp; "
-            f"<b>Date:</b> {safe(f['audit_date'])} &nbsp;|&nbsp; <b>Location:</b> {safe(f['location'])}<br>"
-            f"<b>Status:</b> {safe(f['status'])} &nbsp;|&nbsp; <b>Close-out:</b> {safe(f['closeout_status']) or 'Open'}"
-            + (f" &nbsp;|&nbsp; <b>CAPA:</b> {safe(f['capa_number'])}" if safe(f['capa_number']) else "")
+        dialog_style = (
+            "QDialog{background:#e8eef5;}"
+            "QLabel{color:#061018;font-weight:700;}"
+            "QGroupBox{font-weight:900;color:#061018;border:2px solid #334155;border-radius:8px;margin-top:10px;padding-top:12px;background:#f5f8fc;}"
+            "QGroupBox::title{color:#061018;}"
+            "QTextEdit,QLineEdit{color:#061018;font-weight:600;border:1px solid #64748b;border-radius:4px;background:white;}"
+            "QPushButton{font-weight:800;padding:6px 12px;border-radius:5px;}"
         )
-        meta.setWordWrap(True); meta.setTextFormat(Qt.TextFormat.RichText)
-        lay.addWidget(meta)
+        blue_btn = ("QPushButton{background:#0f4c81;color:#ffffff;font-weight:800;padding:3px 8px;"
+                    "border:1px solid #0b3a63;border-radius:4px;}"
+                    "QPushButton:hover{background:#0b3a63;color:#ffffff;}"
+                    "QPushButton:disabled{background:#94a3b8;color:#e2e8f0;border:1px solid #94a3b8;}")
+        green_btn = ("QPushButton{background:#166534;color:#ffffff;font-weight:800;padding:3px 8px;"
+                     "border:1px solid #14532d;border-radius:4px;}"
+                     "QPushButton:hover{background:#14532d;color:#ffffff;}"
+                     "QPushButton:disabled{background:#94a3b8;color:#e2e8f0;border:1px solid #94a3b8;}")
+        red_btn = ("QPushButton{background:#7f1d1d;color:#ffffff;font-weight:800;padding:3px 8px;"
+                   "border:1px solid #5f1515;border-radius:4px;}"
+                   "QPushButton:hover{background:#5f1515;color:#ffffff;}")
+        evidence_filter = ("Evidence Files (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.tif *.tiff *.pdf *.doc *.docx "
+                           "*.xls *.xlsx *.txt *.mp4 *.avi *.mov);;All Files (*)")
 
-        obs = safe(f["observation_text"]) if "observation_text" in f.keys() else ""
-        if not obs:
-            obs = safe(f["evidence"]) or safe(f["checklist_pts"])
-        for heading, value in (
-            ("Observation / Finding", obs),
-            ("Corrective Action", safe(f["corrective_action"])),
-            ("Responsible / Target", f"{safe(f['responsible']) or '—'}  |  Target: {safe(f['target_date']) or '—'}"),
-        ):
-            g = QGroupBox(heading)
-            gl = QVBoxLayout(g)
-            lab = QLabel(xml_safe(value) or "—")
-            lab.setWordWrap(True)
-            lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            gl.addWidget(lab)
-            lay.addWidget(g)
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Audit Close-out Evidence — {safe(f['finding_no'])} / {safe(f['audit_number'])}")
+        dialog.setWindowFlags(dialog.windowFlags() | Qt.WindowType.WindowMinMaxButtonsHint | Qt.WindowType.WindowCloseButtonHint)
+        dialog.setSizeGripEnabled(True)
+        dialog.resize(1100, 820)
+        fit_dialog_to_desktop(dialog, 0.95, 0.94)
+        dialog.setStyleSheet(dialog_style)
+        outer = QVBoxLayout(dialog)
+        outer.setContentsMargins(10, 10, 10, 8)
+        outer.setSpacing(8)
 
-        # Evidence cards (observation-style)
-        evidence_box = QGroupBox("Close-out Evidence")
-        el = QVBoxLayout(evidence_box)
+        title = QLabel(
+            f"<b style='font-size:15px;color:#061018;'>{html.escape(safe(f['finding_no']))}</b>"
+            f" &nbsp; <span style='color:#0b1f33;'>{html.escape(safe(f['audit_number']))} | {html.escape(safe(f['audit_type']))}</span>"
+            f" &nbsp; <span style='color:#334155;'>{html.escape(safe(f['location']))} | {html.escape(safe(f['audit_date']))}</span>"
+        )
+        title.setTextFormat(Qt.TextFormat.RichText)
+        outer.addWidget(title)
+        sub = QLabel(
+            f"<span style='color:#334155;'>Responsible: {html.escape(safe(f['responsible']) or '—')} &nbsp;|&nbsp; "
+            f"Target: {html.escape(safe(f['target_date']) or '—')}"
+            + (f" &nbsp;|&nbsp; CAPA: {html.escape(safe(f['capa_number']))}" if safe(f['capa_number']) else "")
+            + "</span>"
+        )
+        sub.setTextFormat(Qt.TextFormat.RichText)
+        outer.addWidget(sub)
+
+        # Finding detail + corrective action(s): equal boxes side by side (same as observation dialog)
+        top_split = QHBoxLayout()
+        obs_box = QGroupBox("Observation / Finding Detail")
+        obs_lay = QVBoxLayout(obs_box)
+        obs_text = QTextEdit(); obs_text.setReadOnly(True)
+        obs_parts = []
+        if safe(f["checklist_pts"]).strip():
+            obs_parts.append("Checklist point: " + safe(f["checklist_pts"]).strip())
+        obs_body = safe(f["observation_text"]).strip() if "observation_text" in f.keys() else ""
+        obs_body = obs_body or safe(f["evidence"]).strip()
+        if obs_body:
+            obs_parts.append("Observation / Evidence: " + obs_body)
+        obs_text.setPlainText("\n\n".join(obs_parts) or "No observation recorded")
+        obs_text.setMaximumHeight(110)
+        obs_lay.addWidget(obs_text)
+        act_box = QGroupBox("Corrective Action(s)")
+        act_lay = QVBoxLayout(act_box)
+        act_text = QTextEdit(); act_text.setReadOnly(True)
+        act_text.setPlainText(format_corrective_actions_display(safe(f["corrective_action"]), numbered=True) or "No corrective action recorded")
+        act_text.setMaximumHeight(110)
+        act_lay.addWidget(act_text)
+        top_split.addWidget(obs_box, 1)
+        top_split.addWidget(act_box, 1)
+        outer.addLayout(top_split)
+
+        progress_label = QLabel()
+        outer.addWidget(progress_label)
+        submitter_box = QLineEdit(safe(db.setting("current_user", "") or db.setting("username", "")) or safe(f["responsible"]))
+        submitter_box.setPlaceholderText("Evidence submitted by (name / ID)")
+        submitter_box.setMinimumHeight(32)
+        outer.addWidget(submitter_box)
+
         cards_host = QWidget()
-        cards_lay = QVBoxLayout(cards_host)
-        cards_lay.setContentsMargins(0, 0, 0, 0)
-        pending_paths = []
+        cards_grid = QGridLayout(cards_host)
+        cards_grid.setSpacing(12)
+        cards_grid.setContentsMargins(6, 6, 6, 6)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setMinimumHeight(360)
+        scroll.setWidget(cards_host)
+        outer.addWidget(scroll, 1)
 
-        def refresh_cards():
-            while cards_lay.count():
-                item = cards_lay.takeAt(0)
-                w = item.widget()
-                if w:
-                    w.deleteLater()
-            atts = list(aud_finding_attachments(finding_id) or [])
-            for p in pending_paths:
-                atts.append({"file_path": p, "attachment_type": "New (not saved)"})
-            if not atts:
-                cards_lay.addWidget(QLabel("No evidence attached yet. Use Browse to add files."))
-                return
-            for a in atts:
-                fp = safe(a["file_path"] if not isinstance(a, dict) else a.get("file_path", a["file_path"]))
+        view_idx = {}  # corrective action number -> evidence currently shown in its preview (-1 = newest)
+
+        def make_preview(fp, fixed_h=180, box=(380, 170)):
+            preview = QLabel()
+            preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            preview.setFixedHeight(fixed_h)
+            preview.setStyleSheet("background:#ffffff;border:1px solid #94a3b8;border-radius:4px;")
+            resolved = resolve_attachment_path(fp) if fp else None
+            fname = Path(safe(fp).replace("\\", "/")).name if fp else "(no file)"
+            stream = attachment_image_stream(resolved) if resolved else None
+            if stream:
                 try:
-                    fp = safe(a["file_path"])
-                except Exception:
-                    fp = safe(a.get("file_path", ""))
-                card = QFrame()
-                card.setFrameShape(QFrame.Shape.StyledPanel)
-                card.setStyleSheet("QFrame{background:#f8fafc;border:1px solid #94a3b8;border-radius:6px;}")
-                cl = QHBoxLayout(card)
-                prev = QLabel()
-                prev.setFixedSize(120, 90)
-                prev.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                prev.setStyleSheet("background:#fff;border:1px solid #cbd5e1;")
-                pth = Path(fp) if fp else None
-                if pth and pth.is_file() and pth.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}:
-                    pix = QPixmap(str(pth))
+                    pix = QPixmap()
+                    pix.loadFromData(stream.read())
                     if not pix.isNull():
-                        prev.setPixmap(pix.scaled(118, 88, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+                        preview.setPixmap(pix.scaled(box[0], box[1], Qt.AspectRatioMode.KeepAspectRatio,
+                                                     Qt.TransformationMode.SmoothTransformation))
                     else:
-                        prev.setText("Image")
-                elif pth and pth.is_file():
-                    prev.setText(pth.suffix.upper() or "FILE")
+                        preview.setText(fname)
+                except Exception:
+                    preview.setText(fname)
+            elif resolved:
+                preview.setText(f"{fname}\n(non-image file — use View)")
+            else:
+                preview.setText("File missing on disk")
+            return preview
+
+        def open_file(fp):
+            resolved = resolve_attachment_path(fp)
+            if resolved:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(resolved)))
+            else:
+                QMessageBox.information(dialog, "Evidence", "The file could not be found on disk.")
+
+        def update_progress(prog):
+            pct, total, done = prog["pct"], prog["total"], prog["approved"]
+            if prog["closed"]:
+                progress_label.setText(f"Close-out progress: 100%  |  {done} of {total} corrective actions approved  |  FINDING CLOSED")
+                progress_label.setStyleSheet("font-weight:800;color:#14532d;padding:7px;background:#DCFCE7;border:1px solid #166534;border-radius:4px;")
+            else:
+                progress_label.setText(f"Close-out progress: {pct}%  |  {done} of {total} corrective actions approved  |  {total - done} remaining")
+                progress_label.setStyleSheet("font-weight:800;color:#061018;padding:7px;background:#E8F1FB;border:1px solid #64748b;border-radius:4px;")
+
+        def notify():
+            if on_change:
+                try:
+                    on_change()
+                except Exception:
+                    logging.exception("Audit close-out refresh callback failed")
+
+        def attach(idx):
+            who = submitter_box.text().strip()
+            if not who:
+                QMessageBox.warning(dialog, "Submitter Required", "Enter the name / ID of the person submitting the evidence.")
+                return
+            paths, _ = QFileDialog.getOpenFileNames(dialog, f"Attach Evidence — Corrective Action {idx}", "", evidence_filter)
+            if not paths:
+                return
+            added = 0
+            for p in paths:
+                try:
+                    aud_add_action_evidence(finding_id, idx, p, who)
+                    added += 1
+                except Exception as exc:
+                    logging.exception("Audit close-out attach failed")
+                    QMessageBox.warning(dialog, "Attach Failed", str(exc))
+                    break
+            if added:
+                view_idx[idx] = -1
+                build_cards()
+                notify()
+
+        def view_files(idx):
+            rows = aud_closeout_progress(finding_id)["actions"][idx - 1]["rows"]
+            available = [safe(r["file_path"]) for r in rows if resolve_attachment_path(safe(r["file_path"]))]
+            if not available:
+                return QMessageBox.information(dialog, "Evidence", "No readable evidence is attached to this corrective action.")
+            if len(available) == 1:
+                return open_file(available[0])
+            names = [Path(p.replace("\\", "/")).name for p in available]
+            choice, ok = QInputDialog.getItem(dialog, "View Action Evidence", "Select a file to open:", names, 0, False)
+            if ok and choice:
+                open_file(available[names.index(choice)])
+
+        def delete_file(idx):
+            rows = [r for r in aud_closeout_progress(finding_id)["actions"][idx - 1]["rows"]
+                    if safe(r["review_status"]).strip().casefold() != "approved"]
+            if not rows:
+                return QMessageBox.information(dialog, "Delete Evidence", "There is no evidence that can be deleted (approved evidence is locked).")
+            names = [Path(safe(r["file_path"]).replace("\\", "/")).name for r in rows]
+            choice, ok = QInputDialog.getItem(dialog, "Delete Action Evidence", "Select the file to remove:", names, 0, False)
+            if not ok or not choice:
+                return
+            target = rows[names.index(choice)]
+            if QMessageBox.question(dialog, "Delete Evidence", f"Remove '{choice}' from Corrective Action {idx}?",
+                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+            try:
+                aud_delete_action_evidence(int(target["id"]))
+            except Exception as exc:
+                QMessageBox.warning(dialog, "Delete Failed", str(exc))
+                return
+            build_cards()
+            notify()
+
+        def review_dialog(idx):
+            prog = aud_closeout_progress(finding_id)
+            act = prog["actions"][idx - 1]
+            targets = [r for r in act["rows"] if safe(r["review_status"]).strip().casefold() not in ("approved", "rejected")]
+            if not targets:
+                return QMessageBox.information(dialog, "Review & Approve", "There is no evidence awaiting review on this corrective action.")
+            rd = QDialog(dialog)
+            rd.setWindowTitle(f"Review & Approve — Corrective Action {idx} — {safe(f['finding_no'])}")
+            rd.resize(980, 760)
+            fit_dialog_to_desktop(rd, 0.92, 0.92)
+            rd.setStyleSheet(dialog_style)
+            rl = QVBoxLayout(rd)
+            rl.setContentsMargins(10, 10, 10, 8)
+            rl.setSpacing(8)
+            head = QGroupBox(f"Corrective Action {idx}")
+            hl = QVBoxLayout(head)
+            ht = QTextEdit(); ht.setReadOnly(True); ht.setPlainText(act["text"]); ht.setMaximumHeight(90)
+            hl.addWidget(ht)
+            rl.addWidget(head)
+            ev_box = QGroupBox(f"Evidence awaiting review — {len(targets)} file(s)")
+            el = QVBoxLayout(ev_box)
+            rscroll = QScrollArea(); rscroll.setWidgetResizable(True); rscroll.setMinimumHeight(300)
+            rhost = QWidget(); rgrid = QGridLayout(rhost)
+            rgrid.setSpacing(12); rgrid.setContentsMargins(6, 6, 6, 6)
+            for n, r in enumerate(targets):
+                fp = safe(r["file_path"])
+                ecard = QGroupBox(f"Evidence {n + 1}")
+                ecard.setMinimumWidth(400)
+                ecard.setMinimumHeight(300)
+                ecl = QVBoxLayout(ecard)
+                meta = QLabel(
+                    f"<b>File:</b> {html.escape(Path(fp.replace(chr(92), '/')).name)}<br>"
+                    f"<b>Submitted by:</b> {html.escape(safe(r['uploaded_by']) or '—')}  {html.escape(safe(r['uploaded_at'])[:19])}"
+                )
+                meta.setTextFormat(Qt.TextFormat.RichText)
+                meta.setWordWrap(True)
+                ecl.addWidget(meta)
+                ecl.addWidget(make_preview(fp))
+                ob = QPushButton("Open file")
+                ob.setStyleSheet(blue_btn)
+                ob.clicked.connect(lambda checked=False, p=fp: open_file(p))
+                ecl.addWidget(ob)
+                rgrid.addWidget(ecard, n // 2, n % 2)
+            rscroll.setWidget(rhost)
+            el.addWidget(rscroll)
+            rl.addWidget(ev_box, 1)
+            form = QHBoxLayout()
+            reviewer_box = QLineEdit(safe(db.setting("current_user", "") or db.setting("username", "")))
+            reviewer_box.setPlaceholderText("Reviewed / approved by (name / role)")
+            reviewer_box.setMinimumHeight(32)
+            remark_box = QLineEdit()
+            remark_box.setPlaceholderText("Remark (required if Reject)")
+            remark_box.setMinimumHeight(32)
+            form.addWidget(QLabel("Reviewer:")); form.addWidget(reviewer_box, 1)
+            form.addWidget(QLabel("Remark:")); form.addWidget(remark_box, 2)
+            rl.addLayout(form)
+            rbtns = QHBoxLayout()
+            approve_b = QPushButton("Approve")
+            reject_b = QPushButton("Reject")
+            cancel_b = QPushButton("Cancel")
+            for b in (approve_b, reject_b, cancel_b):
+                b.setMinimumHeight(40)
+            approve_b.setStyleSheet(green_btn)
+            reject_b.setStyleSheet(red_btn)
+            rbtns.addWidget(approve_b); rbtns.addWidget(reject_b); rbtns.addStretch(1); rbtns.addWidget(cancel_b)
+            rl.addLayout(rbtns)
+
+            def decide(decision):
+                try:
+                    result = aud_review_action(finding_id, idx, decision, reviewer_box.text(), remark_box.text())
+                except ValueError as exc:
+                    QMessageBox.warning(rd, "Review", str(exc))
+                    return
+                except Exception as exc:
+                    logging.exception("Audit close-out review failed")
+                    QMessageBox.critical(rd, "Review Error", str(exc))
+                    return
+                rd.accept()
+                if decision == AUD_ACTION_APPROVED:
+                    msg = f"Corrective Action {idx} approved.\nClose-out progress: {result['pct']}%."
+                    if result["closed"]:
+                        msg += "\n\nAll corrective actions are approved — the finding is now CLOSED."
                 else:
-                    prev.setText("Missing")
-                cl.addWidget(prev)
-                right = QVBoxLayout()
-                name = Path(fp).name if fp else "—"
-                right.addWidget(QLabel(f"<b>{xml_safe(name)}</b>"))
-                typ = ""
-                try:
-                    typ = safe(a["attachment_type"]) if "attachment_type" in a.keys() else safe(a.get("attachment_type", ""))
-                except Exception:
-                    typ = ""
-                if typ:
-                    right.addWidget(QLabel(typ))
-                open_b = QPushButton("Open")
-                open_b.setMaximumWidth(100)
+                    msg = f"Corrective Action {idx} evidence rejected and returned.\nAttach new evidence and resubmit for review."
+                QMessageBox.information(dialog, "Review Saved", msg)
+                build_cards()
+                notify()
 
-                def _open(path=fp):
-                    if path and Path(path).is_file():
-                        QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).resolve())))
+            approve_b.clicked.connect(lambda: decide(AUD_ACTION_APPROVED))
+            reject_b.clicked.connect(lambda: decide(AUD_ACTION_REJECTED))
+            cancel_b.clicked.connect(rd.reject)
+            rd.exec()
 
-                open_b.clicked.connect(_open)
-                right.addWidget(open_b)
-                right.addStretch(1)
-                cl.addLayout(right, 1)
-                cards_lay.addWidget(card)
+        def step_preview(idx, delta):
+            view_idx[idx] = view_idx.get(idx, 0) + delta
+            build_cards()
 
-        refresh_cards()
-        el.addWidget(cards_host)
-        row = QHBoxLayout()
-        path_edit = QLineEdit(); path_edit.setPlaceholderText("Selected file path…")
-        browse = QPushButton("Browse…")
-        add_btn = QPushButton("Add Evidence")
-        def choose():
-            p, _ = QFileDialog.getOpenFileName(d, "Select Close-out Evidence")
-            if p:
-                path_edit.setText(p)
-        def add_file():
-            p = path_edit.text().strip()
-            if not p or not Path(p).exists():
-                QMessageBox.warning(d, "File Required", "Choose an existing evidence file.")
-                return
-            pending_paths.append(p)
-            path_edit.clear()
-            refresh_cards()
-        browse.clicked.connect(choose)
-        add_btn.clicked.connect(add_file)
-        row.addWidget(path_edit, 1); row.addWidget(browse); row.addWidget(add_btn)
-        el.addLayout(row)
-        lay.addWidget(evidence_box)
+        def build_cards():
+            while cards_grid.count():
+                item = cards_grid.takeAt(0)
+                w = item.widget()
+                if w is not None:
+                    w.deleteLater()
+            prog = aud_closeout_progress(finding_id)
+            locked = prog["closed"]
+            update_progress(prog)
+            for i, act in enumerate(prog["actions"]):
+                n = act["index"]
+                rows = act["rows"]
+                status = act["status"]
+                card = QGroupBox(f"Corrective Action {n}  |  {status}")
+                card.setMinimumWidth(420)
+                card.setMinimumHeight(400)
+                card.setMaximumHeight(480)
+                cl = QVBoxLayout(card)
+                cl.setSpacing(6)
 
-        comments = QTextEdit()
-        comments.setPlaceholderText("Close-out comments / verification notes")
-        comments.setPlainText(safe(f["closeout_comments"]))
-        comments.setMaximumHeight(100)
-        lay.addWidget(QLabel("<b>Comments</b>"))
-        lay.addWidget(comments)
+                act_lbl = QLabel(html.escape(act["text"][:400]))
+                act_lbl.setWordWrap(True)
+                act_lbl.setStyleSheet("font-weight:700;color:#061018;")
+                cl.addWidget(act_lbl)
 
-        form = QFormLayout()
-        submitter = QLineEdit(safe(f["closeout_submitted_by"]) or safe(f["responsible"]))
-        submitter.setPlaceholderText("Submitted by")
-        reviewer = QLineEdit()
-        reviewer.setPlaceholderText("Reviewed by")
-        approver = QLineEdit(safe(f["closeout_approved_by"]))
-        approver.setPlaceholderText("Approved by")
-        form.addRow("Submitted By:", submitter)
-        form.addRow("Reviewed By:", reviewer)
-        form.addRow("Approved By:", approver)
-        lay.addLayout(form)
-        status_lab = QLabel(f"Current status: <b>{safe(f['closeout_status']) or 'Open'}</b>")
-        status_lab.setTextFormat(Qt.TextFormat.RichText)
-        lay.addWidget(status_lab)
+                if rows:
+                    shown = view_idx.get(n, 0)
+                    shown = (len(rows) - 1) if shown < 0 else shown % len(rows)
+                    view_idx[n] = shown
+                    cur = rows[shown]
+                    cl.addWidget(make_preview(safe(cur["file_path"])))
+                    nav = QHBoxLayout()
+                    prev_b = QPushButton("◀")
+                    next_b = QPushButton("▶")
+                    for b in (prev_b, next_b):
+                        b.setFixedWidth(40)
+                        b.setStyleSheet(blue_btn)
+                        b.setEnabled(len(rows) > 1)
+                    prev_b.clicked.connect(lambda checked=False, k=n: step_preview(k, -1))
+                    next_b.clicked.connect(lambda checked=False, k=n: step_preview(k, 1))
+                    nav_lbl = QLabel(f"Evidence {shown + 1} of {len(rows)}: "
+                                     f"{html.escape(Path(safe(cur['file_path']).replace(chr(92), '/')).name)}")
+                    nav_lbl.setStyleSheet("color:#334155;font-weight:600;")
+                    nav.addWidget(prev_b); nav.addWidget(nav_lbl, 1); nav.addWidget(next_b)
+                    cl.addLayout(nav)
+                else:
+                    empty_preview = make_preview("")
+                    empty_preview.setText("No evidence attached yet")
+                    cl.addWidget(empty_preview)
 
-        scroll.setWidget(body)
-        root.addWidget(scroll, 1)
+                if status == AUD_ACTION_APPROVED:
+                    if act["reviewed_by"]:
+                        st_text = f"Review: APPROVED by {act['reviewed_by']} on {act['reviewed_at'][:10]}"
+                    else:
+                        st_text = "Review: APPROVED (closed finding)"
+                    st_style = "color:#166534;font-weight:900;"
+                elif status == AUD_ACTION_REJECTED:
+                    st_text = "Review: REJECTED — " + (act["remark"] or "attach new evidence and resubmit")
+                    st_style = "color:#7f1d1d;font-weight:900;"
+                elif status == AUD_ACTION_PENDING:
+                    st_text = "Review: Pending — use Review & Approve"
+                    st_style = "color:#92400e;font-weight:800;"
+                else:
+                    st_text = "Review: Attach evidence to begin"
+                    st_style = "color:#334155;font-weight:800;"
+                st_lbl = QLabel(st_text)
+                st_lbl.setWordWrap(True)
+                st_lbl.setStyleSheet(st_style)
+                cl.addWidget(st_lbl)
 
-        btns = QHBoxLayout()
-        save_btn = QPushButton("Save for later")
-        submit_btn = QPushButton("Submit for Review")
-        review_btn = QPushButton("Mark Reviewed")
-        approve_btn = QPushButton("Approve & Close")
+                btn_row = QHBoxLayout()
+                attach_b = QPushButton("Attach Evidence")
+                view_b = QPushButton("View")
+                del_b = QPushButton("Delete")
+                for b in (attach_b, view_b, del_b):
+                    b.setMinimumHeight(34)
+                    b.setStyleSheet(blue_btn)
+                attach_b.setEnabled(not locked)
+                del_b.setEnabled(not locked and bool(rows))
+                view_b.setEnabled(bool(rows))
+                attach_b.clicked.connect(lambda checked=False, k=n: attach(k))
+                view_b.clicked.connect(lambda checked=False, k=n: view_files(k))
+                del_b.clicked.connect(lambda checked=False, k=n: delete_file(k))
+                btn_row.addWidget(attach_b); btn_row.addWidget(view_b); btn_row.addWidget(del_b)
+                cl.addLayout(btn_row)
+
+                review_b = QPushButton("Review && Approve")
+                review_b.setMinimumHeight(36)
+                review_b.setStyleSheet(green_btn)
+                review_b.setEnabled(not locked and status == AUD_ACTION_PENDING)
+                review_b.clicked.connect(lambda checked=False, k=n: review_dialog(k))
+                cl.addWidget(review_b)
+                cards_grid.addWidget(card, i // 2, i % 2)
+
+        controls = QHBoxLayout()
+        hint = QLabel("Attach evidence to each corrective action, then Review & Approve it. "
+                      "The finding closes automatically when 100% of corrective actions are approved.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#334155;font-weight:600;")
         close_btn = QPushButton("Close")
-        for b in (save_btn, submit_btn, review_btn, approve_btn, close_btn):
-            b.setMinimumHeight(36)
-            b.setMinimumWidth(120)
-        submit_btn.setStyleSheet("font-weight:bold;background:#17365D;color:white;")
-        approve_btn.setStyleSheet("font-weight:bold;background:#0f766e;color:white;")
-        btns.addWidget(save_btn)
-        btns.addWidget(submit_btn)
-        btns.addWidget(review_btn)
-        btns.addWidget(approve_btn)
-        btns.addStretch(1)
-        btns.addWidget(close_btn)
-        root.addLayout(btns)
-
-        def _persist_pending(who):
-            for p in list(pending_paths):
-                try:
-                    aud_add_finding_attachment(finding_id, p, who or "User", "Close-out Evidence")
-                except Exception:
-                    logging.exception("attach closeout evidence")
-            pending_paths.clear()
-            refresh_cards()
-
-        def do_save():
-            try:
-                _persist_pending(submitter.text().strip())
-                db.execute(
-                    "UPDATE aud_findings SET closeout_comments=?, closeout_submitted_by=?, updated_at=? WHERE id=?",
-                    (comments.toPlainText().strip(), submitter.text().strip(), aud_ts(), finding_id),
-                )
-                QMessageBox.information(d, "Saved", "Close-out details saved for later.")
-                status_lab.setText(f"Current status: <b>{safe(db.fetchone('SELECT closeout_status FROM aud_findings WHERE id=?', (finding_id,))['closeout_status']) or 'Open'}</b>")
-                if on_change:
-                    on_change()
-            except Exception as exc:
-                logging.exception("closeout save")
-                QMessageBox.warning(d, "Save Failed", str(exc))
-
-        def do_submit():
-            who = submitter.text().strip()
-            if not who:
-                QMessageBox.warning(d, "Name Required", "Enter Submitted By name.")
-                return
-            try:
-                paths = list(pending_paths)
-                aud_submit_closeout(finding_id, comments.toPlainText().strip(), paths, who)
-                pending_paths.clear()
-                refresh_cards()
-                QMessageBox.information(d, "Submitted", "Finding submitted for review.")
-                status_lab.setText("Current status: <b>Submitted for Review</b>")
-                if on_change:
-                    on_change()
-            except Exception as exc:
-                logging.exception("closeout submit")
-                QMessageBox.warning(d, "Submit Failed", str(exc))
-
-        def do_review():
-            who = reviewer.text().strip()
-            if not who:
-                name, ok = QInputDialog.getText(d, "Review", "Reviewed by — full name:")
-                if not ok or not name.strip():
-                    return
-                reviewer.setText(name.strip())
-                who = name.strip()
-            try:
-                _persist_pending(who)
-                db.execute(
-                    """UPDATE aud_findings SET closeout_status=?, closeout_comments=?, updated_at=? WHERE id=?""",
-                    ("Pending Approval", comments.toPlainText().strip() or f"Reviewed by {who}", aud_ts(), finding_id),
-                )
-                QMessageBox.information(d, "Reviewed", "Marked as reviewed — ready for approval.")
-                status_lab.setText("Current status: <b>Pending Approval</b>")
-                if on_change:
-                    on_change()
-            except Exception as exc:
-                logging.exception("closeout review")
-                QMessageBox.warning(d, "Review Failed", str(exc))
-
-        def do_approve():
-            who = approver.text().strip()
-            if not who:
-                name, ok = QInputDialog.getText(d, "Approve", "Approved by — full name:")
-                if not ok or not name.strip():
-                    return
-                approver.setText(name.strip())
-                who = name.strip()
-            try:
-                _persist_pending(who)
-                cur = db.fetchone("SELECT closeout_status FROM aud_findings WHERE id=?", (finding_id,))
-                if safe(cur["closeout_status"]) not in ("Submitted for Review", "Pending Approval"):
-                    aud_submit_closeout(finding_id, comments.toPlainText().strip(), [], submitter.text().strip() or who)
-                aud_approve_closeout(finding_id, who, comments.toPlainText().strip())
-                QMessageBox.information(d, "Closed", "Finding closed after approval.")
-                if on_change:
-                    on_change()
-                d.accept()
-            except Exception as exc:
-                logging.exception("closeout approve")
-                QMessageBox.warning(d, "Approve Failed", str(exc))
-
-        save_btn.clicked.connect(do_save)
-        submit_btn.clicked.connect(do_submit)
-        review_btn.clicked.connect(do_review)
-        approve_btn.clicked.connect(do_approve)
-        close_btn.clicked.connect(d.reject)
-        try:
-            fit_dialog_to_desktop(d, 0.78, 0.84)
-        except Exception:
-            pass
-        d.exec()
+        close_btn.setMinimumHeight(40)
+        controls.addWidget(hint, 1)
+        controls.addWidget(close_btn)
+        outer.addLayout(controls)
+        close_btn.clicked.connect(dialog.reject)
+        build_cards()
+        dialog.exec()
 
 
     def _aud_build_summary_register(self, ctx):
@@ -14558,7 +15212,7 @@ class MainWindow(QMainWindow):
                 days_label, overdue = aud_days_remaining(f["target_date"], status)
                 vals = [
                     safe(f["finding_no"]), obs, safe(f["corrective_action"]), safe(f["responsible"]),
-                    safe(f["target_date"]), days_label, status, safe(f["capa_number"]) or "—"
+                    safe(f["target_date"]), days_label, aud_status_with_pct(f, status), safe(f["capa_number"]) or "—"
                 ]
                 for c, v in enumerate(vals):
                     item = self._aud_item(v, f["id"])
