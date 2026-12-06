@@ -5273,10 +5273,14 @@ def aud_add_finding_attachment(finding_id, source_path, uploaded_by="", attachme
 
 def aud_submit_closeout(finding_id, comments, evidence_paths, submitted_by):
     """Responsible person submits close-out for senior review."""
+    try:
+        aud_reopen_incorrectly_closed_finding(finding_id)
+    except Exception:
+        logging.exception("reopen before submit closeout")
     f = db.fetchone("SELECT * FROM aud_findings WHERE id=?", (finding_id,))
     if not f:
         raise ValueError("Finding not found.")
-    if safe(f["status"]) == "Closed" or safe(f["closeout_status"]) in ("Closed", "Approved"):
+    if aud_finding_is_closed(f):
         raise ValueError("This finding is already closed.")
     saved = []
     for p in evidence_paths or []:
@@ -5370,7 +5374,53 @@ def aud_finding_is_closed(finding):
         co = safe(finding["closeout_status"]).strip()
     except Exception:
         co = ""
-    return safe(finding["status"]).strip() == "Closed" or co in ("Closed", "Approved")
+    # Explicit approval / closed closeout_status is authoritative.
+    if co in ("Closed", "Approved"):
+        return True
+    # status=Closed alone is only treated as closed when an approver was recorded
+    # (guards against earlier builds that closed findings on evidence upload).
+    if safe(finding["status"]).strip() == "Closed":
+        try:
+            approver = safe(finding["closeout_approved_by"]).strip()
+        except Exception:
+            approver = ""
+        if approver:
+            return True
+        # No approver — treat as still open so evidence can be submitted / resubmitted.
+        return False
+    return False
+
+
+def aud_reopen_incorrectly_closed_finding(finding_id):
+    """Re-open a finding that was closed without a recorded approver (legacy bug recovery)."""
+    f = db.fetchone("SELECT * FROM aud_findings WHERE id=?", (finding_id,))
+    if not f:
+        return False
+    try:
+        co = safe(f["closeout_status"]).strip().casefold()
+        approver = safe(f["closeout_approved_by"]).strip() if "closeout_approved_by" in f.keys() else ""
+    except Exception:
+        return False
+    if co in ("closed", "approved") and not approver:
+        # Restore to In Progress so evidence submit / review can continue
+        db.execute(
+            """UPDATE aud_findings SET status='In Progress',
+               closeout_status=CASE
+                   WHEN lower(trim(COALESCE(closeout_status,''))) IN ('closed','approved') THEN 'In Progress'
+                   ELSE closeout_status
+               END,
+               closeout_pct=CASE WHEN COALESCE(closeout_pct,0)>=100 THEN 99 ELSE closeout_pct END,
+               updated_at=? WHERE id=?""",
+            (aud_ts(), finding_id),
+        )
+        return True
+    if safe(f["status"]).strip() == "Closed" and not approver:
+        db.execute(
+            "UPDATE aud_findings SET status='In Progress', updated_at=? WHERE id=?",
+            (aud_ts(), finding_id),
+        )
+        return True
+    return False
 
 
 def aud_status_with_pct(finding, status):
@@ -5460,7 +5510,9 @@ def aud_recalc_closeout(finding_id, reviewer=""):
     any_evidence = any(a["rows"] for a in acts)
     names = "; ".join(Path(safe(r["file_path"])).name for a in acts for r in a["rows"])
     pct = prog["pct"]
-    if prog["total"] and pct >= 100:
+    # Only auto-close when every corrective action has been APPROVED by a reviewer.
+    # Evidence-upload percentage must never close the finding by itself.
+    if prog["total"] and prog["approved"] >= prog["total"]:
         who = safe(reviewer)
         db.execute(
             "UPDATE aud_findings SET closeout_status='Closed', status='Closed', closeout_pct=100, closeout_evidence=?, "
@@ -5511,6 +5563,11 @@ def aud_add_action_evidence(finding_id, action_index, source_path, uploaded_by="
     source = Path(source_path)
     if not source.is_file():
         raise ValueError("Attachment file not found.")
+    # Recover findings that were auto-closed by the old evidence-% logic
+    try:
+        aud_reopen_incorrectly_closed_finding(finding_id)
+    except Exception:
+        logging.exception("reopen before add evidence")
     prog = aud_closeout_progress(finding_id)
     if prog["closed"]:
         raise ValueError("This finding is already closed. Its evidence is read-only.")
@@ -14878,6 +14935,10 @@ class MainWindow(QMainWindow):
           - "approve" : final approver performs Approve Close-out
         Progress % shows evidence completion while drafting, then approval progress after submit.
         """
+        try:
+            aud_reopen_incorrectly_closed_finding(finding_id)
+        except Exception:
+            logging.exception("reopen in closeout dialog")
         f = db.fetchone(
             """SELECT f.*, a.number AS audit_number, a.audit_type, a.audit_date, a.location,
                       a.auditor AS audit_auditor, a.auditee
@@ -15657,82 +15718,58 @@ class MainWindow(QMainWindow):
 
 
     def _aud_build_closeout_section(self, ctx):
-        """Close Out: audit summary → select audit → findings with evidence (same style as observation close-out).
-        Save evidence per finding. When >= 75% findings have close-out evidence, enable Submit for Review.
+        """Close Out — single audit register. Click an audit to open its findings in a dialog.
+        From the findings dialog, open a finding to attach / submit close-out evidence.
         """
         tab = QWidget()
         lay = QVBoxLayout(tab)
         intro = QLabel(
-            "Close Out — select an audit to open its findings. Attach close-out evidence per finding and Save. "
-            "When evidence is uploaded for at least 75% of findings, Submit for Review becomes available. "
-            "Below 75% only Save is available. You can return later to upload remaining evidence."
+            "Close Out — one register of audits. Double-click (or select and Open) an audit to view its findings. "
+            "In the findings dialog, open a finding to attach close-out evidence and Submit for Review. "
+            "When evidence covers at least 75% of findings, Submit Audit for Review becomes available."
         )
         intro.setWordWrap(True)
         lay.addWidget(intro)
 
-        summary_bar = QLabel("Select an audit to see close-out progress.")
+        summary_bar = QLabel("Select an audit and open it to work on findings.")
         summary_bar.setStyleSheet(
             "font-weight:700;color:#17365D;padding:8px;background:#E8F1FB;border:1px solid #B7C9D6;border-radius:4px;"
         )
         summary_bar.setWordWrap(True)
         lay.addWidget(summary_bar)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-
-        left = QWidget(); left_lay = QVBoxLayout(left); left_lay.setContentsMargins(0, 0, 0, 0)
-        left_lay.addWidget(QLabel("<b>Audits</b>"))
+        search_row = QHBoxLayout()
         search = QLineEdit(); search.setPlaceholderText("Search audit number, type, location…")
-        left_lay.addWidget(search)
+        search_row.addWidget(search, 1)
+        refresh_btn = QPushButton("Refresh")
+        search_row.addWidget(refresh_btn)
+        lay.addLayout(search_row)
+
         audit_table = self._aud_table([
             "Audit No.", "Type", "Date", "Location",
             "Open", "Closed", "% Closed", "% Evidence", "Workflow Status"
         ])
         self._aud_readonly(audit_table)
         audit_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        left_lay.addWidget(audit_table, 1)
-        splitter.addWidget(left)
-
-        right = QWidget(); right_lay = QVBoxLayout(right); right_lay.setContentsMargins(0, 0, 0, 0)
-        right_title = QLabel("<b>Findings for selected audit</b> — select a finding and attach close-out evidence")
-        right_lay.addWidget(right_title)
-        finding_table = self._aud_table([
-            "Finding No.", "Observation / Finding", "Corrective Action", "Responsible",
-            "Target Date", "Close-out Status", "Evidence Files", "Remarks"
-        ])
-        self._aud_readonly(finding_table)
-        finding_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        finding_table.horizontalHeader().setStretchLastSection(True)
-        right_lay.addWidget(finding_table, 1)
+        lay.addWidget(audit_table, 1)
 
         btn_row = QHBoxLayout()
-        open_btn = QPushButton("Open / Edit Close-out Evidence")
+        open_btn = QPushButton("Open Audit Findings")
+        open_btn.setStyleSheet("font-weight:bold;background:#0f766e;color:white;")
         open_btn.setMinimumHeight(36)
-        open_btn.setStyleSheet("font-weight:bold;background:#17365D;color:white;")
         submit_btn = QPushButton("Submit Audit for Review")
         submit_btn.setMinimumHeight(36)
-        submit_btn.setStyleSheet("font-weight:bold;background:#166534;color:white;")
-        submit_btn.setEnabled(False)
-        save_exit_btn = QPushButton("Save & Exit")
-        save_exit_btn.setMinimumHeight(36)
+        submit_btn.setStyleSheet("font-weight:bold;background:#17365D;color:white;")
         btn_row.addWidget(open_btn)
         btn_row.addWidget(submit_btn)
         btn_row.addStretch(1)
-        btn_row.addWidget(save_exit_btn)
-        right_lay.addLayout(btn_row)
-        splitter.addWidget(right)
-        splitter.setSizes([480, 720])
-        lay.addWidget(splitter, 1)
+        lay.addLayout(btn_row)
 
         state = {"audit_id": None}
 
         def selected_audit_id():
             r = audit_table.currentRow()
             item = audit_table.item(r, 0) if r >= 0 else None
-            return int(item.data(Qt.ItemDataRole.UserRole)) if item and item.data(Qt.ItemDataRole.UserRole) else None
-
-        def selected_finding_id():
-            r = finding_table.currentRow()
-            item = finding_table.item(r, 0) if r >= 0 else None
             return int(item.data(Qt.ItemDataRole.UserRole)) if item and item.data(Qt.ItemDataRole.UserRole) else None
 
         def load_audits():
@@ -15754,90 +15791,191 @@ class MainWindow(QMainWindow):
                     f"{r['pct_uploaded']}%", safe(r["workflow_status"]),
                 ]
                 for c, v in enumerate(vals):
-                    item = self._aud_item(v, r["id"])
-                    audit_table.setItem(i, c, item)
-            if state["audit_id"]:
-                load_findings(state["audit_id"])
-
-        def load_findings(audit_id):
-            state["audit_id"] = audit_id
-            progress = aud_audit_closeout_progress(audit_id)
-            audit = aud_get(audit_id)
-            wf = aud_derive_workflow_status(audit, progress) if audit else "—"
-            summary_bar.setText(
-                f"Audit: {safe(audit['number']) if audit else '—'}  |  "
-                f"Findings: {progress['total']}  |  Open: {progress['open_n']}  |  Closed: {progress['closed_n']}  "
-                f"({progress['pct_closed']}%)  |  Evidence uploaded: {progress['uploaded_n']}/{progress['total']} "
-                f"({progress['pct_uploaded']}%)  |  Still need upload: {progress['need_upload_n']}  |  "
-                f"Status: {wf}"
-            )
-            # Enable submit when >= 75% have evidence and not already under review/approved
-            can_submit = progress["total"] > 0 and progress["pct_uploaded"] >= 75.0
-            already = safe(audit["audit_closeout_status"] if audit and "audit_closeout_status" in audit.keys() else "").casefold()
-            if already in ("under review", "under approval", "approved", "closed"):
-                can_submit = False
-                submit_btn.setText("Already Submitted / In Review")
-            else:
-                submit_btn.setText("Submit Audit for Review")
-            submit_btn.setEnabled(can_submit)
-
-            findings = progress["findings"]
-            finding_table.setRowCount(len(findings))
-            for i, f in enumerate(findings):
-                atts = aud_finding_attachments(f["id"])
-                att_names = "; ".join(Path(safe(a["file_path"]).replace("\\", "/")).name for a in atts) or "—"
-                remarks = safe(f["closeout_comments"] if "closeout_comments" in f.keys() else "")
-                obs = safe(f["observation_text"] if "observation_text" in f.keys() else "") or safe(f["evidence"]) or safe(f["checklist_pts"])
-                vals = [
-                    safe(f["finding_no"]), obs, safe(f["corrective_action"]), safe(f["responsible"]),
-                    safe(f["target_date"]),
-                    safe(f["closeout_status"] if "closeout_status" in f.keys() else "") or safe(f["status"]) or "Open",
-                    att_names, remarks[:120],
-                ]
-                for c, v in enumerate(vals):
-                    item = self._aud_item(v, f["id"])
-                    finding_table.setItem(i, c, item)
-
-        def on_audit_clicked(*_):
-            aid = selected_audit_id()
-            if aid:
-                load_findings(aid)
-
-        def open_workspace():
-            fid = selected_finding_id()
-            if not fid:
-                QMessageBox.information(tab, "Select Finding", "Select a finding row first, then open close-out evidence.")
-                return
-            def after():
-                if state["audit_id"]:
-                    load_findings(state["audit_id"])
-                load_audits()
-                if "refresh_summary" in ctx:
-                    ctx["refresh_summary"]()
-                if "refresh_review_approve" in ctx:
-                    ctx["refresh_review_approve"]()
-            self._aud_closeout_dialog(int(fid), on_change=after, mode="submit")
-
-        def do_submit():
+                    audit_table.setItem(i, c, self._aud_item(v, r["id"]))
             aid = state["audit_id"] or selected_audit_id()
+            if aid:
+                progress = aud_audit_closeout_progress(aid)
+                audit = aud_get(aid)
+                summary_bar.setText(
+                    f"Audit: {safe(audit['number']) if audit else '—'}  |  "
+                    f"Findings: {progress['total']}  |  Open: {progress['open_n']}  |  "
+                    f"Closed: {progress['closed_n']} ({progress['pct_closed']}%)  |  "
+                    f"Evidence: {progress['uploaded_n']}/{progress['total']} ({progress['pct_uploaded']}%)  |  "
+                    f"Workflow: {safe(progress and aud_derive_workflow_status(audit, progress) if audit else '—')}"
+                )
+
+        def open_findings_dialog(audit_id=None):
+            aid = audit_id or selected_audit_id()
+            if not aid:
+                QMessageBox.information(tab, "Select Audit", "Select an audit row first.")
+                return
+            state["audit_id"] = aid
+            audit = aud_get(aid)
+            if not audit:
+                QMessageBox.warning(tab, "Audit", "Audit record not found.")
+                return
+
+            dlg = QDialog(tab)
+            dlg.setWindowTitle(f"Close-out Findings — {safe(audit['number'])}")
+            dlg.resize(1100, 640)
+            fit_dialog_to_desktop(dlg, 0.92, 0.88)
+            outer = QVBoxLayout(dlg)
+
+            progress = aud_audit_closeout_progress(aid)
+            head = QLabel(
+                f"<b>{html.escape(safe(audit['number']))}</b>  |  "
+                f"{html.escape(safe(audit['audit_type']))}  |  "
+                f"{html.escape(safe(audit['location']))}  |  "
+                f"Evidence: {progress['uploaded_n']}/{progress['total']} ({progress['pct_uploaded']}%)"
+            )
+            head.setTextFormat(Qt.TextFormat.RichText)
+            outer.addWidget(head)
+            tip = QLabel(
+                "Select a finding and click Open Finding (or double-click) to attach evidence and submit. "
+                "Findings are not closed until a reviewer / approver completes review."
+            )
+            tip.setWordWrap(True)
+            tip.setStyleSheet("color:#526579;")
+            outer.addWidget(tip)
+
+            ftable = self._aud_table([
+                "Finding No.", "Observation / Finding", "Corrective Action", "Responsible",
+                "Target Date", "Close-out Status", "Evidence Files", "Remarks"
+            ])
+            self._aud_readonly(ftable)
+            ftable.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+            ftable.horizontalHeader().setStretchLastSection(True)
+            outer.addWidget(ftable, 1)
+
+            def load_findings():
+                # Recover any findings incorrectly closed without an approver
+                for f in _aud_finding_content_rows(aid):
+                    try:
+                        aud_reopen_incorrectly_closed_finding(int(f["id"]))
+                    except Exception:
+                        logging.exception("reopen finding")
+                findings = _aud_finding_content_rows(aid)
+                ftable.setRowCount(len(findings))
+                for i, f in enumerate(findings):
+                    obs = safe(f["observation_text"] if "observation_text" in f.keys() else "") or safe(f["evidence"]) or safe(f["checklist_pts"])
+                    att_names = "; ".join(
+                        Path(safe(a["file_path"]).replace("\\", "/")).name
+                        for a in aud_finding_attachments(f["id"])
+                    )
+                    remarks = safe(f["closeout_comments"] if "closeout_comments" in f.keys() else "")
+                    # Display status without treating legacy auto-close as final
+                    co = safe(f["closeout_status"] if "closeout_status" in f.keys() else "") or safe(f["status"]) or "Open"
+                    if aud_finding_is_closed(f):
+                        co = "Closed"
+                    vals = [
+                        safe(f["finding_no"]), obs, safe(f["corrective_action"]), safe(f["responsible"]),
+                        safe(f["target_date"]), co, att_names, remarks[:120],
+                    ]
+                    for c, v in enumerate(vals):
+                        ftable.setItem(i, c, self._aud_item(v, f["id"]))
+                progress = aud_audit_closeout_progress(aid)
+                head.setText(
+                    f"<b>{html.escape(safe(audit['number']))}</b>  |  "
+                    f"{html.escape(safe(audit['audit_type']))}  |  "
+                    f"{html.escape(safe(audit['location']))}  |  "
+                    f"Evidence: {progress['uploaded_n']}/{progress['total']} ({progress['pct_uploaded']}%)"
+                )
+
+            def selected_finding_id():
+                r = ftable.currentRow()
+                item = ftable.item(r, 0) if r >= 0 else None
+                return int(item.data(Qt.ItemDataRole.UserRole)) if item and item.data(Qt.ItemDataRole.UserRole) else None
+
+            def open_one_finding():
+                fid = selected_finding_id()
+                if not fid:
+                    QMessageBox.information(dlg, "Select Finding", "Select a finding row first.")
+                    return
+                try:
+                    aud_reopen_incorrectly_closed_finding(int(fid))
+                except Exception:
+                    logging.exception("reopen before dialog")
+                def after():
+                    load_findings()
+                    load_audits()
+                    if "refresh_summary" in ctx:
+                        ctx["refresh_summary"]()
+                    if "refresh_review_approve" in ctx:
+                        ctx["refresh_review_approve"]()
+                self._aud_closeout_dialog(int(fid), on_change=after, mode="submit")
+
+            def do_submit_audit():
+                progress = aud_audit_closeout_progress(aid)
+                if progress["pct_uploaded"] < 75.0:
+                    QMessageBox.warning(
+                        dlg, "75% Required",
+                        f"Close-out evidence must cover at least 75% of findings before Submit for Review.\n\n"
+                        f"Current: {progress['uploaded_n']}/{progress['total']} ({progress['pct_uploaded']}%)."
+                    )
+                    return
+                name, ok = QInputDialog.getText(dlg, "Submit for Review", "Submitted by (name / ID):")
+                if not ok or not safe(name).strip():
+                    if ok:
+                        QMessageBox.warning(dlg, "Name Required", "Enter the name of the person submitting.")
+                    return
+                try:
+                    aud_submit_audit_for_review(aid, name.strip())
+                    QMessageBox.information(
+                        dlg, "Submitted",
+                        "Audit submitted for review. It now appears on the Review and Approve tab."
+                    )
+                    load_findings()
+                    load_audits()
+                    if "refresh_summary" in ctx:
+                        ctx["refresh_summary"]()
+                    if "refresh_review_approve" in ctx:
+                        ctx["refresh_review_approve"]()
+                except Exception as exc:
+                    logging.exception("audit submit for review")
+                    QMessageBox.warning(dlg, "Cannot Submit", str(exc))
+
+            brow = QHBoxLayout()
+            open_f = QPushButton("Open Selected Finding")
+            open_f.setStyleSheet("font-weight:bold;background:#0f766e;color:white;")
+            open_f.setMinimumHeight(34)
+            sub_a = QPushButton("Submit Audit for Review")
+            sub_a.setStyleSheet("font-weight:bold;background:#17365D;color:white;")
+            sub_a.setMinimumHeight(34)
+            close_d = QPushButton("Close")
+            close_d.setMinimumHeight(34)
+            brow.addWidget(open_f)
+            brow.addWidget(sub_a)
+            brow.addStretch(1)
+            brow.addWidget(close_d)
+            outer.addLayout(brow)
+
+            open_f.clicked.connect(open_one_finding)
+            ftable.cellDoubleClicked.connect(lambda *_: open_one_finding())
+            sub_a.clicked.connect(do_submit_audit)
+            close_d.clicked.connect(dlg.accept)
+            load_findings()
+            dlg.exec()
+            load_audits()
+
+        def do_submit_from_register():
+            aid = selected_audit_id()
             if not aid:
                 QMessageBox.information(tab, "Select Audit", "Select an audit first.")
                 return
+            state["audit_id"] = aid
             progress = aud_audit_closeout_progress(aid)
             if progress["pct_uploaded"] < 75.0:
                 QMessageBox.warning(
                     tab, "75% Required",
                     f"Close-out evidence must cover at least 75% of findings before Submit for Review.\n\n"
                     f"Current: {progress['uploaded_n']}/{progress['total']} ({progress['pct_uploaded']}%).\n"
-                    f"Still need upload: {progress['need_upload_n']}.\n\n"
-                    f"Use Save on each finding to attach evidence, then return here to submit."
+                    f"Open the audit findings and attach evidence first."
                 )
                 return
             name, ok = QInputDialog.getText(tab, "Submit for Review", "Submitted by (name / ID):")
-            if not ok:
-                return
-            if not safe(name).strip():
-                QMessageBox.warning(tab, "Name Required", "Enter the name of the person submitting.")
+            if not ok or not safe(name).strip():
+                if ok:
+                    QMessageBox.warning(tab, "Name Required", "Enter the name of the person submitting.")
                 return
             try:
                 aud_submit_audit_for_review(aid, name.strip())
@@ -15845,7 +15983,6 @@ class MainWindow(QMainWindow):
                     tab, "Submitted",
                     "Audit submitted for review. It now appears on the Review and Approve tab."
                 )
-                load_findings(aid)
                 load_audits()
                 if "refresh_summary" in ctx:
                     ctx["refresh_summary"]()
@@ -15855,21 +15992,11 @@ class MainWindow(QMainWindow):
                 logging.exception("audit submit for review")
                 QMessageBox.warning(tab, "Cannot Submit", str(exc))
 
-        def save_exit():
-            load_audits()
-            QMessageBox.information(
-                tab, "Saved",
-                "Progress saved. You can return later to upload remaining close-out evidence.\n"
-                "Submit for Review unlocks at 75% evidence coverage."
-            )
-
-        audit_table.cellClicked.connect(on_audit_clicked)
-        audit_table.cellDoubleClicked.connect(on_audit_clicked)
-        finding_table.cellDoubleClicked.connect(lambda *_: open_workspace())
-        open_btn.clicked.connect(open_workspace)
-        submit_btn.clicked.connect(do_submit)
-        save_exit_btn.clicked.connect(save_exit)
+        audit_table.cellDoubleClicked.connect(lambda *_: open_findings_dialog())
+        open_btn.clicked.connect(lambda: open_findings_dialog())
+        submit_btn.clicked.connect(do_submit_from_register)
         search.textChanged.connect(lambda *_: load_audits())
+        refresh_btn.clicked.connect(load_audits)
         ctx["refresh_closeout_section"] = load_audits
         load_audits()
         return tab
@@ -15965,18 +16092,27 @@ class MainWindow(QMainWindow):
                     stored = ""
                 if mode == "Under Review":
                     if wf != "under review" and stored not in ("under review", "submitted for review"):
-                        continue
+                        # Also show when evidence was submitted but workflow text differs
+                        if r.get("submitted_n", 0) <= 0 and stored not in ("under review", "submitted for review"):
+                            continue
+                        if stored in ("under approval", "approved", "closed") or wf in ("under approval", "approved"):
+                            continue
                 elif mode == "Under Approval":
                     if wf != "under approval" and stored not in ("under approval", "pending approval"):
-                        continue
+                        if r.get("reviewed_n", 0) <= 0 and stored not in ("under approval", "pending approval"):
+                            continue
+                        if stored in ("approved", "closed") or wf == "approved":
+                            continue
                 elif mode == "Approved / Closed":
                     if wf != "approved" and stored not in ("approved", "closed"):
-                        continue
+                        if r.get("pct_approved", 0) < 100.0 and r.get("approved_n", 0) <= 0:
+                            continue
                 else:
-                    # All submitted audits — anything under review/approval/approved or submitted_n>0
-                    if not (wf in ("under review", "under approval", "approved") or r["submitted_n"] > 0 or stored in (
-                        "under review", "under approval", "approved", "submitted for review"
-                    )):
+                    # All submitted audits — anything under review/approval/approved or with submissions
+                    if not (wf in ("under review", "under approval", "approved")
+                            or r.get("submitted_n", 0) > 0
+                            or r.get("pct_uploaded", 0) >= 75.0
+                            or stored in ("under review", "under approval", "approved", "submitted for review", "closed")):
                         continue
                 blob = " ".join(safe(r[k]) for k in ("number", "audit_type", "location", "workflow_status")).casefold()
                 if needle and needle not in blob:
@@ -16041,13 +16177,20 @@ class MainWindow(QMainWindow):
             f = db.fetchone("SELECT * FROM aud_findings WHERE id=?", (fid,))
             if not f:
                 return
+            # Recover findings incorrectly closed without an approver so review can proceed
+            try:
+                aud_reopen_incorrectly_closed_finding(int(fid))
+                f = db.fetchone("SELECT * FROM aud_findings WHERE id=?", (fid,))
+            except Exception:
+                logging.exception("reopen in review")
             audit = aud_get(f["audit_id"])
             cs = safe(f["closeout_status"] if "closeout_status" in f.keys() else "").casefold()
+            is_closed = aud_finding_is_closed(f)
 
             dlg = QDialog(tab)
             dlg.setWindowTitle(f"Finding Close-out — {safe(f['finding_no'])}")
-            dlg.resize(920, 640)
-            fit_dialog_to_desktop(dlg, 0.9, 0.88)
+            dlg.resize(980, 700)
+            fit_dialog_to_desktop(dlg, 0.92, 0.90)
             outer = QVBoxLayout(dlg)
             outer.addWidget(QLabel(
                 f"<b>{html.escape(safe(f['finding_no']))}</b>  |  "
@@ -16062,38 +16205,71 @@ class MainWindow(QMainWindow):
             meta.setWordWrap(True)
             outer.addWidget(meta)
 
-            outer.addWidget(QLabel("<b>Close-out evidence</b>"))
-            att_list = QListWidget()
-            for a in aud_finding_attachments(fid):
-                att_list.addItem(Path(safe(a["file_path"]).replace("\\", "/")).name)
-            outer.addWidget(att_list, 1)
+            outer.addWidget(QLabel("<b>Close-out evidence submitted for this finding</b>"))
+            att_table = QTableWidget(0, 5)
+            att_table.setHorizontalHeaderLabels(["File", "Action #", "Review Status", "Uploaded By", "Reviewed By"])
+            att_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+            att_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            att_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+            atts = aud_finding_attachments(fid)
+            att_table.setRowCount(len(atts))
+            for i, a in enumerate(atts):
+                att_table.setItem(i, 0, QTableWidgetItem(Path(safe(a["file_path"]).replace("\\", "/")).name))
+                att_table.setItem(i, 1, QTableWidgetItem(str(a["action_index"] if "action_index" in a.keys() else "")))
+                att_table.setItem(i, 2, QTableWidgetItem(safe(a["review_status"] if "review_status" in a.keys() else "")))
+                att_table.setItem(i, 3, QTableWidgetItem(safe(a["uploaded_by"] if "uploaded_by" in a.keys() else "")))
+                att_table.setItem(i, 4, QTableWidgetItem(safe(a["reviewed_by"] if "reviewed_by" in a.keys() else "")))
+            outer.addWidget(att_table, 1)
 
             def open_att():
-                row = att_list.currentRow()
-                atts = aud_finding_attachments(fid)
+                row = att_table.currentRow()
                 if row < 0 or row >= len(atts):
                     return
                 fp = resolve_attachment_path(atts[row]["file_path"])
                 if fp:
                     QDesktopServices.openUrl(QUrl.fromLocalFile(str(fp)))
+                else:
+                    QMessageBox.information(dlg, "File", "Evidence file could not be located on disk.")
 
             open_file_btn = QPushButton("Open Selected Evidence File")
             open_file_btn.clicked.connect(open_att)
             outer.addWidget(open_file_btn)
 
+            # Full evidence workspace (read-only style when reviewing)
+            open_ws = QPushButton("Open Full Evidence Workspace")
+            open_ws.setStyleSheet("font-weight:bold;background:#0f766e;color:white;")
+            def open_workspace_review():
+                mode = "approve" if cs in ("pending approval",) else "review"
+                if is_closed:
+                    mode = "approve"
+                def after():
+                    if state["audit_id"]:
+                        load_findings(state["audit_id"])
+                    load_audits()
+                    if "refresh_summary" in ctx:
+                        ctx["refresh_summary"]()
+                    if "refresh_closeout_section" in ctx:
+                        ctx["refresh_closeout_section"]()
+                self._aud_closeout_dialog(int(fid), on_change=after, mode=mode)
+            open_ws.clicked.connect(open_workspace_review)
+            outer.addWidget(open_ws)
+
             outer.addWidget(QLabel("<b>Remarks / decision comments</b>"))
             remarks = QTextEdit()
+            remarks.setMaximumHeight(90)
             remarks.setPlainText(safe(f["closeout_comments"] if "closeout_comments" in f.keys() else ""))
-            remarks.setMinimumHeight(90)
             outer.addWidget(remarks)
 
-            name_edit = QLineEdit(safe(db.setting("current_user", "") or db.setting("username", "")))
+            name_row = QHBoxLayout()
+            name_edit = QLineEdit()
             name_edit.setPlaceholderText("Reviewer / Approver name")
-            outer.addWidget(name_edit)
+            name_row.addWidget(QLabel("Name:"))
+            name_row.addWidget(name_edit, 1)
+            outer.addLayout(name_row)
 
             buttons = QHBoxLayout()
             review_approve = QPushButton("Review — Approve (send to Approval)")
-            review_return = QPushButton("Review — Return for Resubmit")
+            review_return = QPushButton("Return for Resubmit")
             final_approve = QPushButton("Final Approve (Close Finding)")
             close_btn = QPushButton("Close")
             for b in (review_approve, review_return, final_approve, close_btn):
@@ -16105,8 +16281,8 @@ class MainWindow(QMainWindow):
             buttons.addWidget(close_btn)
             outer.addLayout(buttons)
 
-            # Enable based on status
-            if cs in ("approved", "closed"):
+            # Enable buttons based on current stage
+            if is_closed:
                 review_approve.setEnabled(False)
                 review_return.setEnabled(False)
                 final_approve.setEnabled(False)
@@ -16114,15 +16290,14 @@ class MainWindow(QMainWindow):
                 review_approve.setEnabled(False)
                 review_return.setEnabled(True)
                 final_approve.setEnabled(True)
-            elif cs in ("submitted for review", "pending review", "returned"):
+            elif cs in ("submitted for review", "in progress", "returned", "open", ""):
                 review_approve.setEnabled(True)
                 review_return.setEnabled(True)
                 final_approve.setEnabled(False)
             else:
-                # still allow review of any non-approved with evidence
                 review_approve.setEnabled(True)
                 review_return.setEnabled(True)
-                final_approve.setEnabled(False)
+                final_approve.setEnabled(cs in ("pending approval", "submitted for review"))
 
             def after_decision():
                 if state["audit_id"]:
@@ -16164,6 +16339,7 @@ class MainWindow(QMainWindow):
             final_approve.clicked.connect(do_final)
             close_btn.clicked.connect(dlg.reject)
             dlg.exec()
+
 
         audit_table.cellClicked.connect(on_audit_clicked)
         audit_table.cellDoubleClicked.connect(on_audit_clicked)
