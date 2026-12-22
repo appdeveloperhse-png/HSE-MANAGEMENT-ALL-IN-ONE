@@ -48,6 +48,7 @@ jobs:
             --name HSE-Management-System `
             --hidden-import=pypdf `
             --collect-all pypdf `
+            --collect-submodules desktop_agent `
             app/main.py
 
       - name: Verify EXE
