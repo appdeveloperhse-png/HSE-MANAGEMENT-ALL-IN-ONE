@@ -19,3 +19,14 @@ dist/
 
 .DS_Store
 Thumbs.db
+
+# Local backups and one-time installers
+*.before_*
+*.before-*
+*.phase3-backup
+HSE_DATABASE_INVENTORY.txt
+/capa_edit_ui.py
+/install_capa_ui.py
+/fix_observation_sync.py
+/get_hse_database.py
+desktop_agent/test_*.py

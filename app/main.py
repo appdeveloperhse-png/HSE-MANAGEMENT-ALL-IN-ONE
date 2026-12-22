@@ -16582,7 +16582,9 @@ class MainWindow(QMainWindow):
         w, layout = self.page("CAPA Tracking Register")
         info = QLabel(
             "Single CAPA workflow: attach evidence under Manager Action Evidence, submit once, then approve or reject once. "
-            "The linked Observation Register is updated automatically. Completion % = corrective actions with evidence ÷ total actions."
+            "The linked Observation Register is updated automatically. "
+            "Double-click a CAPA row to open its linked observation. Use Edit CAPA to change Responsible, Priority, Target Date and actions for pending CAPAs. "
+            "Completion % = corrective actions with evidence ÷ total actions."
         )
         info.setWordWrap(True)
         info.setStyleSheet("color:#245486;padding:4px;")
@@ -16590,7 +16592,7 @@ class MainWindow(QMainWindow):
 
         toolbar = QGridLayout()
         btns = {}
-        _capa_actions = ["+ New CAPA", "Refresh Register", "Open Linked Observation", "Manager Action Evidence", "Submit for Approval",
+        _capa_actions = ["+ New CAPA", "Refresh Register", "Open Linked Observation", "Edit CAPA", "Manager Action Evidence", "Submit for Approval",
                          "Approve / Reject CAPA", "Delete Selected", "Deletion History", "Export CSV", "Export Excel", "Export PDF", "Export Word"]
         for _i, text_label in enumerate(_capa_actions):
             b = QPushButton(text_label)
@@ -16756,6 +16758,15 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, "Linked Observation", "This CAPA is not linked to an HSE observation.")
                 return
             self.observation_form(load, obs["id"])
+
+        def edit_selected_capa():
+            capa_id = selected_capa_id()
+            if capa_id is None:
+                return
+            from desktop_agent.capa_edit_ui import show_edit_capa_dialog
+            show_edit_capa_dialog(
+                self, db, capa_id, on_saved=load,
+                open_linked_observation=open_linked_observation)
 
         def submit_actions_for_approval():
             capa_id = selected_capa_id()
@@ -17039,6 +17050,9 @@ class MainWindow(QMainWindow):
         btns["+ New CAPA"].clicked.connect(lambda: self.capa_form(load))
         btns["Refresh Register"].clicked.connect(refresh_register)
         btns["Open Linked Observation"].clicked.connect(open_linked_observation)
+        btns["Edit CAPA"].clicked.connect(edit_selected_capa)
+        table.itemDoubleClicked.connect(
+            lambda _item: open_linked_observation())
         btns["Manager Action Evidence"].clicked.connect(manage_evidence)
         btns["Submit for Approval"].clicked.connect(submit_actions_for_approval)
         btns["Approve / Reject CAPA"].clicked.connect(set_approval)
@@ -20893,7 +20907,18 @@ class MainWindow(QMainWindow):
 
     def cloud_sync_page(self):
         """Dedicated cloud page; the first pilot synchronises selected non-CAPA observations only."""
-        w, layout = self.page("Cloud Sync & Supabase Connection")
+        w, outer = self.page("Cloud Sync & Supabase Connection")
+
+        # Make the whole Cloud Sync page scrollable on any screen size
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(10)
+        scroll.setWidget(content)
+        outer.addWidget(scroll, 1)
 
         intro = QLabel(
             "Connect this HSE application to Supabase. Cloud transfer is manual: select one Observation to upload or download. "
@@ -20927,6 +20952,8 @@ class MainWindow(QMainWindow):
         data_test.clicked.connect(lambda: self.test_supabase_cloud_data(cloud_url, cloud_key))
         cloud_form.addRow(data_test)
         layout.addWidget(cloud_group)
+        from desktop_agent.cloud_sync_ui import add_fastapi_cloud_panel
+        add_fastapi_cloud_panel(self, layout, db)
 
         scope_note = QLabel(
             "FIRST PILOT SCOPE: Observation Register records with CAPA Required = No, including their direct observation attachments "
