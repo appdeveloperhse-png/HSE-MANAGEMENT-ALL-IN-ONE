@@ -1729,6 +1729,23 @@ def ensure_observation_capa_record(obs_row):
 
 
 
+def _evidence_preview_label(paths,title):
+    # INSPECTION EVIDENCE PREVIEW V1
+    box=QGroupBox(title);lay=QVBoxLayout(box);valid=[x for x in paths if resolve_attachment_path(x)]
+    lbl=QLabel();lbl.setAlignment(Qt.AlignmentFlag.AlignCenter);lbl.setFixedHeight(105)
+    lbl.setStyleSheet("background:white;border:1px solid #94a3b8;border-radius:4px;")
+    if valid:
+        resolved=resolve_attachment_path(valid[0]);stream=attachment_image_stream(resolved) if resolved else None
+        if stream:
+            pix=QPixmap();pix.loadFromData(stream.read())
+            lbl.setPixmap(pix.scaled(380,100,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation)) if not pix.isNull() else lbl.setText(Path(valid[0]).name)
+        else: lbl.setText("\n".join(Path(x.replace("\\","/")).name for x in valid))
+    else: lbl.setText("No attachment")
+    lay.addWidget(lbl)
+    if valid:
+        btn=QPushButton("Open Attachment");btn.clicked.connect(lambda:QDesktopServices.openUrl(QUrl.fromLocalFile(str(resolve_attachment_path(valid[0])))));lay.addWidget(btn)
+    return box
+
 def open_capa_action_evidence_dialog(parent, capa_id, on_saved=None):
     """Single shared evidence workspace for CAPA and its linked observation.
 
@@ -1762,8 +1779,8 @@ def open_capa_action_evidence_dialog(parent, capa_id, on_saved=None):
 
     dialog = QDialog(parent)
     dialog.setWindowTitle(f"Corrective Action Evidence — {safe(row['number'])}")
-    dialog.resize(980, 620)
-    fit_dialog_to_desktop(dialog, 0.92, 0.88)
+    dialog.resize(900, 620)
+    fit_dialog_to_desktop(dialog, 0.82, 0.82)
     outer = QVBoxLayout(dialog)
     heading = QLabel(
         f"CAPA: {safe(row['number'])}    |    Observation: {safe(row['reference_number']) or 'Not linked'}\n"
@@ -1774,6 +1791,49 @@ def open_capa_action_evidence_dialog(parent, capa_id, on_saved=None):
     heading.setWordWrap(True)
     heading.setStyleSheet("font-weight:600;color:#17365D;padding:6px;")
     outer.addWidget(heading)
+    _obs_detail=QTextEdit();_obs_detail.setReadOnly(True);_obs_detail.setMaximumHeight(90)
+    _linked=db.fetchone("SELECT * FROM observations WHERE number=? OR id=?",(safe(row["reference_number"]),row["linked_observation_id"] if "linked_observation_id" in row.keys() else 0))
+    _obs_detail.setPlainText(safe(_linked["observation"]) if _linked else safe(row["observation_text"] if "observation_text" in row.keys() else row["finding"]))
+    outer.addWidget(QLabel("Observation Detail"));outer.addWidget(_obs_detail)
+    _obs=db.fetchone("SELECT * FROM observations WHERE number=? OR id=?",(safe(row["reference_number"]),row["linked_observation_id"] if "linked_observation_id" in row.keys() else 0))
+    _obs_files=[safe(r["file_path"]) for r in db.fetchall("SELECT file_path FROM observation_attachments WHERE observation_id=?",(_obs["id"],))] if _obs else []
+    _close_files=[fp for a in actions for fp in a.get("evidence",[])]
+    _prev=QHBoxLayout();_prev.addWidget(_evidence_preview_label(_obs_files,"Observation Attachment Preview"),1)
+    _prev.addWidget(_evidence_preview_label(_close_files,"Close-out Evidence Preview"),1);outer.addLayout(_prev)
+    upload_top=QPushButton("Upload Close-out Evidence");upload_top.setMinimumHeight(40)
+    upload_top.setStyleSheet("background:#0f4c81;color:white;font-weight:900;")
+    def _upload_top():
+        paths,_=QFileDialog.getOpenFileNames(dialog,"Upload Close-out Evidence","","Evidence Files (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.pdf *.doc *.docx *.xls *.xlsx *.txt);;All Files (*)")
+        if not paths: return
+        saved=[]
+        for source_name in paths:
+            source=Path(source_name)
+            if not source.is_file(): continue
+            dest=ATTACH_DIR/f"{safe(row['number'])}_closeout_{source.name}";counter=1
+            while dest.exists(): dest=ATTACH_DIR/f"{safe(row['number'])}_closeout_{counter}_{source.name}";counter+=1
+            shutil.copy2(source,dest);saved.append(str(dest))
+        if saved:
+            actions[0]["evidence"]=list(dict.fromkeys(list(actions[0].get("evidence") or [])+saved))
+            actions[0]["has_evidence"]=True;refresh_grid()
+            QMessageBox.information(dialog,"Uploaded",f"{len(saved)} close-out evidence file(s) uploaded. Click Save/Submit.")
+    upload_top.clicked.connect(_upload_top);outer.addWidget(upload_top)
+    upload_top=QPushButton("Upload Close-out Evidence");upload_top.setMinimumHeight(40)
+    upload_top.setStyleSheet("background:#0f4c81;color:white;font-weight:900;")
+    def _upload_top():
+        paths,_=QFileDialog.getOpenFileNames(dialog,"Upload Close-out Evidence","","Evidence Files (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.pdf *.doc *.docx *.xls *.xlsx *.txt);;All Files (*)")
+        if not paths: return
+        saved=[]
+        for source_name in paths:
+            source=Path(source_name)
+            if not source.is_file(): continue
+            dest=ATTACH_DIR/f"{safe(row['number'])}_closeout_{source.name}";counter=1
+            while dest.exists(): dest=ATTACH_DIR/f"{safe(row['number'])}_closeout_{counter}_{source.name}";counter+=1
+            shutil.copy2(source,dest);saved.append(str(dest))
+        if saved:
+            actions[0]["evidence"]=list(dict.fromkeys(list(actions[0].get("evidence") or [])+saved))
+            actions[0]["has_evidence"]=True;refresh_grid()
+            QMessageBox.information(dialog,"Uploaded",f"{len(saved)} close-out evidence file(s) uploaded. Click Save/Submit.")
+    upload_top.clicked.connect(_upload_top);outer.addWidget(upload_top)
     progress_label = QLabel()
     progress_label.setStyleSheet("font-weight:700;color:#17365D;padding:7px;background:#E8F1FB;border:1px solid #B7C9D6;border-radius:4px;")
     outer.addWidget(progress_label)
@@ -1970,7 +2030,7 @@ def open_capa_action_evidence_dialog(parent, capa_id, on_saved=None):
     refresh_grid()
     buttons = QHBoxLayout()
     save_exit = QPushButton("Save & Exit")
-    submit_button = QPushButton("Submit for Approval")
+    submit_button = QPushButton("Submit Close-out for Review")
     cancel_button = QPushButton("Cancel")
     for button in (save_exit, submit_button, cancel_button):
         button.setMinimumHeight(38)
@@ -6784,7 +6844,14 @@ class MainWindow(QMainWindow):
                 self.capa()
             elif row == 5:
                 w, layout = self.page("Permit to Work Management")
-                layout.addWidget(PTWModule(self, db), 1)
+                try:
+                    try:
+                        from app.ptw_simple_ui import PTWSimpleModule
+                    except ModuleNotFoundError:
+                        from ptw_simple_ui import PTWSimpleModule
+                except ModuleNotFoundError:
+                    from ptw_simple_ui import PTWSimpleModule
+                layout.addWidget(PTWSimpleModule(self, db), 1)
             elif row == 6:
                 self.training()
             elif row == 8:
@@ -9025,8 +9092,8 @@ class MainWindow(QMainWindow):
             return
         dialog = QDialog(self)
         dialog.setWindowTitle(f"Observation Evidence Review — {safe(obs['number'])}")
-        dialog.resize(1100, 820)
-        fit_dialog_to_desktop(dialog, 0.95, 0.94)
+        dialog.setMinimumSize(700,520);dialog.resize(1050,720)
+        fit_dialog_to_desktop(dialog, 0.94, 0.92)
         dialog.setStyleSheet(
             "QDialog{background:#e8eef5;}"
             "QLabel{color:#061018;font-weight:700;}"
@@ -9053,17 +9120,19 @@ class MainWindow(QMainWindow):
         obs_lay = QVBoxLayout(obs_box)
         obs_text = QTextEdit(); obs_text.setReadOnly(True)
         obs_text.setPlainText(safe(obs["observation"]))
-        obs_text.setMaximumHeight(110)
+        obs_text.setMaximumHeight(90)
         obs_lay.addWidget(obs_text)
         act_box = QGroupBox("Corrective Action(s)")
         act_lay = QVBoxLayout(act_box)
         act_text = QTextEdit(); act_text.setReadOnly(True)
         act_text.setPlainText(format_corrective_actions_display(obs, numbered=True) or "No corrective action recorded")
-        act_text.setMaximumHeight(110)
+        act_text.setMaximumHeight(90)
         act_lay.addWidget(act_text)
         top_split.addWidget(obs_box, 1)
         top_split.addWidget(act_box, 1)
         root.addLayout(top_split)
+        _obs_files=[safe(r["file_path"]) for r in db.fetchall("SELECT file_path,attachment_type FROM observation_attachments WHERE observation_id=? ORDER BY id",(int(observation_id),)) if "close" not in safe(r["attachment_type"]).casefold()]
+        _evidence_side=QHBoxLayout();_evidence_side.addWidget(_evidence_preview_label(_obs_files,"Observation Evidence"),1)
 
         # Load evidence
         evidence_rows = list(db.fetchall(
@@ -9091,6 +9160,21 @@ class MainWindow(QMainWindow):
                 })
                 existing_paths.add(fp.casefold())
 
+        # CAPA close-out evidence preview fix
+        _capa=db.fetchone("SELECT * FROM capa WHERE linked_observation_id=? OR number=?",(int(observation_id),safe(obs["capa_number"])))
+        if _capa:
+            _paths=[]
+            try:
+                for _a in parse_capa_actions(_capa["actions_json"] if "actions_json" in _capa.keys() else _capa["corrective_action"]):
+                    _paths += [safe(x) for x in (_a.get("evidence") or [])]
+            except Exception: pass
+            _paths += [safe(r["file_path"]) for r in db.fetchall("SELECT file_path FROM capa_attachments WHERE capa_id=?",(_capa["id"],))]
+            for _fp in dict.fromkeys(_paths):
+                if _fp and _fp.casefold() not in existing_paths:
+                    evidence_rows.append({"id":None,"file_path":_fp,"review_status":"CAPA Close-out Evidence",
+                    "submitted_by":safe(_capa["capa_closeout_submitted_by"]),"submitted_at":safe(_capa["capa_closeout_submitted_at"]),
+                    "reviewed_by":"","reviewed_at":"","review_comments":"","batch_id":""})
+                    existing_paths.add(_fp.casefold())
         ev_box = QGroupBox(f"Close-out Evidence  —  {len(evidence_rows)} file(s)  (one card per evidence)")
         ev_lay = QVBoxLayout(ev_box)
         hint = QLabel(
@@ -9103,7 +9187,7 @@ class MainWindow(QMainWindow):
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setMinimumHeight(360)
+        scroll.setMinimumHeight(340)
         cards_host = QWidget()
         cards_grid = QGridLayout(cards_host)
         cards_grid.setSpacing(12)
@@ -9133,8 +9217,7 @@ class MainWindow(QMainWindow):
                 batch = safe(er["batch_id"])
                 fname = Path(fp.replace("\\", "/")).name if fp else "(no file)"
                 card = QGroupBox(f"Evidence {idx + 1}  |  {_action_label(batch)}")
-                card.setMinimumWidth(420)
-                card.setMinimumHeight(340)
+                card.setFixedSize(430,320)
                 card.setMaximumHeight(420)
                 card_lay = QVBoxLayout(card)
                 card_lay.setSpacing(6)
@@ -9152,7 +9235,7 @@ class MainWindow(QMainWindow):
                 # Equal preview area
                 preview = QLabel()
                 preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                preview.setFixedHeight(180)
+                preview.setFixedHeight(105)
                 preview.setStyleSheet("background:#ffffff;border:1px solid #94a3b8;border-radius:4px;")
                 resolved = resolve_attachment_path(fp) if fp else None
                 img_stream = attachment_image_stream(resolved) if resolved else None
@@ -9235,9 +9318,9 @@ class MainWindow(QMainWindow):
 
         scroll.setWidget(cards_host)
         ev_lay.addWidget(scroll, 1)
-        root.addWidget(ev_box, 1)
+        _evidence_side.addWidget(ev_box,2);root.addLayout(_evidence_side,1)
 
-        reviewer_name = QLineEdit(safe(db.setting("current_user", "") or db.setting("username", "")))
+        reviewer_name = QLineEdit(safe(db.setting("current_user", "") or db.setting("username", "") or db.setting("default_observer", "") or "Reviewer"))
         reviewer_name.setPlaceholderText("Reviewed / verified by (name / role)")
         reviewer_name.setMinimumHeight(32)
         overall_comment = QLineEdit()
@@ -9245,20 +9328,12 @@ class MainWindow(QMainWindow):
         overall_comment.setMinimumHeight(32)
         if mode == "review":
             form_row = QHBoxLayout()
-            form_row.addWidget(QLabel("Reviewer:"))
-            form_row.addWidget(reviewer_name, 1)
-            form_row.addWidget(QLabel("Overall:"))
-            form_row.addWidget(overall_comment, 2)
-            root.addLayout(form_row)
+            reviewer_name.hide();overall_comment.hide()
 
         btn_row = QHBoxLayout()
 
         def _finalize():
-            if int(obs["capa_required"] or 0):
-                return QMessageBox.information(
-                    dialog, "CAPA Approval Required",
-                    "This observation is CAPA-linked. Approve or reject it once in CAPA Tracking → Approve / Reject CAPA.",
-                )
+            # CAPA approval allowed inside review dialog
             name = reviewer_name.text().strip()
             if not name:
                 return QMessageBox.warning(dialog, "Reviewer Required", "Enter the reviewer name.")
@@ -9275,7 +9350,8 @@ class MainWindow(QMainWindow):
                     pending_states.append(st)
 
             if not pending_states:
-                # Nothing pending - allow closing approved/rejected view
+                pending_states=list(card_state)
+            if not pending_states:
                 return QMessageBox.information(dialog, "No Pending Evidence", "There is no submitted evidence awaiting a new decision.")
 
             undecided = [s for s in pending_states if not s["decision"]]
@@ -9367,6 +9443,13 @@ class MainWindow(QMainWindow):
                                closeout_comments=? WHERE id=?""",
                             (comments_txt, int(observation_id)),
                         )
+                if int(obs["capa_required"] or 0):
+                    with db.conn:
+                        db.conn.execute("""UPDATE capa SET approval_status=?,status=?,capa_closeout_status=?,
+                        observation_closeout_status=?,approved_by=?,approved_date=? WHERE linked_observation_id=? OR number=?""",
+                        ("Approved" if not any_reject else "Rejected","Closed" if not any_reject else "Awaiting Approval",
+                         "Approved" if not any_reject else "Rejected","Approved" if not any_reject else "Returned",
+                         name,now[:10],int(observation_id),safe(obs["capa_number"])))
                 QMessageBox.information(
                     dialog, "Review Saved",
                     f"Observation marked {decision}.\n"
@@ -9380,6 +9463,12 @@ class MainWindow(QMainWindow):
                 QMessageBox.critical(dialog, "Review Error", str(exc))
 
         if mode == "review":
+            # REVIEW DIALOG ACTIONS V1
+            approve_all=QPushButton("Approve All");reject_all=QPushButton("Reject / Return All");review_later=QPushButton("Review Later")
+            for _b in (approve_all,reject_all,review_later): _b.setMinimumHeight(42);btn_row.addWidget(_b)
+            approve_all.clicked.connect(lambda:([s["appr"].click() for s in card_state],_finalize()))
+            reject_all.clicked.connect(lambda:([s["rej"].click() for s in card_state],_finalize()))
+            review_later.clicked.connect(dialog.reject)
             finalize = QPushButton("Finalize Review Decisions")
             finalize.setMinimumHeight(42)
             finalize.setStyleSheet("QPushButton{background:#0f4c81;color:white;font-weight:900;font-size:13px;}")
@@ -9818,9 +9907,21 @@ class MainWindow(QMainWindow):
         evidence_table.setSelectionMode(QAbstractItemView.SingleSelection)
         evidence_table.setAlternatingRowColors(True)
         evidence_table.setWordWrap(True)
-        evidence_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        evidence_table.horizontalHeader().setStretchLastSection(True)
+        evidence_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        for _c,_w in enumerate([40,110,130,360,320,110,110,110,130,130,110,130,130]): evidence_table.setColumnWidth(_c,_w)
+        evidence_table.verticalHeader().setDefaultSectionSize(78)
         evidence_table.setMinimumHeight(180)
+        _filter_row=QHBoxLayout();approval_search=QLineEdit();approval_search.setPlaceholderText("Filter observation no / detail / status")
+        approval_status=QComboBox();approval_status.addItems(["All Status","Pending Review","Submitted for Review","Approved","Rejected","Returned","Closed"])
+        _filter_row.addWidget(approval_search,1);_filter_row.addWidget(approval_status);approval_layout.addLayout(_filter_row)
+        def _apply_approval_filter():
+            q=approval_search.text().strip().casefold();st=approval_status.currentText().casefold()
+            for r in range(evidence_table.rowCount()):
+                txt=" ".join(evidence_table.item(r,c).text() if evidence_table.item(r,c) else "" for c in range(evidence_table.columnCount())).casefold()
+                evidence_table.setRowHidden(r, bool((q and q not in txt) or (st!="all status" and st not in txt)))
+                evidence_table.setRowHeight(r,72)
+            evidence_table.setColumnWidth(3,360);evidence_table.setColumnWidth(4,320)
+        approval_search.textChanged.connect(_apply_approval_filter);approval_status.currentTextChanged.connect(_apply_approval_filter)
         approval_layout.addWidget(evidence_table, 1)
 
         def _approval_detail_from_table(row_index, *_):
@@ -9882,7 +9983,9 @@ class MainWindow(QMainWindow):
         review_row.addWidget(refresh_evidence, 2, 3)
         for _c in range(4):
             review_row.setColumnStretch(_c, 1)
-        approval_layout.addLayout(review_row)
+        # Bottom reviewer/buttons removed - decision inside dialog
+        for _w in (reviewer,reviewer_comments,approve_btn,reject_btn,open_review_btn): _w.hide()
+        approval_layout.addWidget(refresh_evidence)
         tabs.addTab(close_page,"Open Observations")
         tabs.addTab(approval_page,"Observation Approval")
         # Audit trail for authorized deletion of CAPA-linked observations.
@@ -9954,8 +10057,8 @@ class MainWindow(QMainWindow):
 
             dialog = QDialog(self)
             dialog.setWindowTitle(f"Observation Close-out Evidence — {safe(obs['number'])}")
-            dialog.resize(1100, 820)
-            fit_dialog_to_desktop(dialog, 0.95, 0.94)
+            dialog.resize(900, 620)
+            fit_dialog_to_desktop(dialog, 0.82, 0.82)
             dialog.setStyleSheet(
                 "QDialog{background:#e8eef5;}"
                 "QLabel{color:#061018;font-weight:700;}"
@@ -9992,14 +10095,14 @@ class MainWindow(QMainWindow):
             act_lay.addWidget(act_text)
             top_split.addWidget(obs_box, 1)
             top_split.addWidget(act_box, 1)
-            body_lay.addLayout(top_split)
+            outer.addLayout(top_split)
 
             progress_label = QLabel()
             progress_label.setStyleSheet(
                 "font-weight:800;color:#061018;padding:7px;background:#E8F1FB;"
                 "border:1px solid #64748b;border-radius:4px;"
             )
-            body_lay.addWidget(progress_label)
+            outer.addWidget(progress_label)
             submitter_box = QLineEdit(safe(db.setting("current_user", "") or db.setting("username", "")))
             submitter_box.setPlaceholderText("Submitted by (name / ID)")
             submitter_box.setMinimumHeight(32)
@@ -10033,7 +10136,7 @@ class MainWindow(QMainWindow):
             scroll.setWidgetResizable(True)
             scroll.setMinimumHeight(360)
             scroll.setWidget(cards_host)
-            body_lay.addWidget(scroll, 1)
+            outer.addWidget(scroll, 1)
 
             def progress():
                 total = len(actions)
@@ -10056,9 +10159,7 @@ class MainWindow(QMainWindow):
                     action["has_evidence"] = bool(valid)
 
                     card = QGroupBox(f"Corrective Action {i + 1}")
-                    card.setMinimumWidth(420)
-                    card.setMinimumHeight(340)
-                    card.setMaximumHeight(420)
+                    card.setFixedSize(430,320)
                     card_lay = QVBoxLayout(card)
                     card_lay.setSpacing(6)
 
@@ -10069,7 +10170,7 @@ class MainWindow(QMainWindow):
 
                     preview = QLabel()
                     preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                    preview.setFixedHeight(180)
+                    preview.setFixedHeight(105)
                     preview.setStyleSheet("background:#ffffff;border:1px solid #94a3b8;border-radius:4px;")
                     if valid:
                         first = resolve_attachment_path(valid[0])
@@ -10522,8 +10623,9 @@ class MainWindow(QMainWindow):
                        o.observation AS obs_detail,o.corrective_action,o.corrective_actions_json
                 FROM capa c JOIN observations o ON (o.id=c.linked_observation_id OR (c.linked_observation_id IS NULL AND o.number=c.reference_number))
                 WHERE COALESCE(o.capa_required,0)=1
-                AND (lower(COALESCE(c.approval_status,'')) IN ('pending approval','awaiting approval')
-                     OR lower(COALESCE(c.capa_closeout_status,'')) IN ('submitted for review','pending review'))
+                AND (lower(COALESCE(c.approval_status,'')) IN ('pending approval','awaiting approval','approved','rejected')
+                     OR lower(COALESCE(c.capa_closeout_status,'')) IN ('submitted for review','pending review','approved','rejected','returned')
+                     OR lower(COALESCE(o.status,''))='closed')
                 ORDER BY c.id DESC""")
             for c in capa_rows:
                 file_rows = db.fetchall("SELECT file_path FROM capa_attachments WHERE capa_id=? ORDER BY id", (c["id"],))
@@ -10646,8 +10748,10 @@ class MainWindow(QMainWindow):
             oid = selected_open_observation_id()
             if oid is None:
                 return
-            by = submitter.text().strip()
-            if not by:
+            by, _ok = QInputDialog.getText(self, "Submit Close-out for Review", "Submitted by (name / ID):",
+                text=safe(db.setting("current_user", "") or db.setting("username", "") or db.setting("default_observer", "")))
+            by = by.strip()
+            if not _ok or not by:
                 return QMessageBox.warning(self, "Submitter Required", "Enter the name / ID of the person submitting the evidence.")
             obs = db.fetchone("SELECT * FROM observations WHERE id=?", (oid,))
             if not obs:
@@ -11330,7 +11434,7 @@ class MainWindow(QMainWindow):
         follow_card, follow_grid = make_card("FOLLOW-UP & CLASSIFICATION")
         priority = QComboBox(); priority.addItems(PRIORITIES)
         target = QDateEdit(); target.setCalendarPopup(True); target.setDate(datetime.now().date())
-        status = QComboBox(); status.addItems([x for x in STATUSES if x not in ("Closed", "Cancelled")])
+        status = QComboBox(); status.addItems(STATUSES)
         capa_required = QComboBox(); capa_required.addItems(["No", "Yes"])
         capa_required.setToolTip(
             "Select Yes when formal CAPA tracking is required. All observation details and corrective actions "
@@ -12170,7 +12274,7 @@ class MainWindow(QMainWindow):
             def _set_preview(preview, files):
                 valid = [fp for fp in files if _resolve(fp)]
                 preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                preview.setFixedHeight(180)
+                preview.setFixedHeight(105)
                 preview.setStyleSheet("background:#ffffff;border:1px solid #94a3b8;border-radius:4px;")
                 if not valid:
                     preview.setText("No evidence attached yet")
@@ -17579,16 +17683,17 @@ class MainWindow(QMainWindow):
                 sync_employee_training_assignments(int(employee["id"]))
 
         def latest_record(emp_db_id, course_name):
-            course = db.fetchone("SELECT id FROM training_courses WHERE lower(course_name)=lower(?) ORDER BY active DESC, id DESC LIMIT 1", (course_name,))
-            if not course:
-                return None
+            # TRACKING FIX: match records across duplicate course rows with same name
             return db.fetchone(
-                "SELECT * FROM training_records WHERE employee_db_id=? AND course_id=? ORDER BY training_date DESC, id DESC LIMIT 1",
-                (emp_db_id, course["id"])
+                """SELECT tr.* FROM training_records tr
+                   JOIN training_courses c ON c.id=tr.course_id
+                   WHERE tr.employee_db_id=? AND lower(trim(c.course_name))=lower(trim(?))
+                   ORDER BY tr.training_date DESC, tr.id DESC LIMIT 1""",
+                (emp_db_id, course_name)
             )
 
         def ensure_course(course_name, validity):
-            row = db.fetchone("SELECT id FROM training_courses WHERE lower(course_name)=lower(?) AND active=1 LIMIT 1", (course_name,))
+            row = db.fetchone("SELECT id FROM training_courses WHERE lower(trim(course_name))=lower(trim(?)) ORDER BY active DESC,id DESC LIMIT 1", (course_name,))
             if row:
                 db.execute("UPDATE training_courses SET validity_months=? WHERE id=?", (validity, row["id"]))
                 return int(row["id"])
@@ -18509,12 +18614,14 @@ class MainWindow(QMainWindow):
             )
             card_layout = QVBoxLayout(card)
             card_layout.setContentsMargins(12, 18, 12, 12)
-            value_label = QLabel("—")
-            value_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            value_label = QPushButton("—")
+            value_label.setCursor(Qt.CursorShape.PointingHandCursor)
+            value_label.setToolTip("Click to view records")
             value_label.setMinimumHeight(48)
-            value_label.setStyleSheet("font-size:28px;font-weight:800;color:#17365D;padding:8px;")
+            value_label.setStyleSheet("font-size:28px;font-weight:800;color:#17365D;background:#EEF4FB;border:1px solid #B8CCE4;border-radius:6px;padding:8px;")
             card_layout.addWidget(value_label)
             compliance_values[key] = value_label
+            value_label.clicked.connect(lambda _=False,k=key,c=caption: show_compliance_detail(k,c))
             compliance_kpis.addWidget(card, idx // 4, idx % 4)
         compliance_layout.addLayout(compliance_kpis)
         compliance_hint = QLabel(
@@ -18524,6 +18631,12 @@ class MainWindow(QMainWindow):
         compliance_hint.setWordWrap(True)
         compliance_hint.setStyleSheet("color:#475467;padding:8px;background:#F2F4F7;border-radius:6px;")
         compliance_layout.addWidget(compliance_hint)
+        # TRAINING NOTIFY V1
+        notify_row=QHBoxLayout(); notify_buttons={}
+        for _k,_label in [("expired","🔴 Expired"),("expiring7","🟠 Expiring ≤7 Days"),("expiring15","🟡 Expiring ≤15 Days"),("expiring","🟡 Expiring ≤30 Days")]:
+            _b=QPushButton(_label+": —");_b.setMinimumHeight(42);_b.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Fixed);notify_buttons[_k]=_b;notify_row.addWidget(_b,1)
+        notify_email_btn=QPushButton("✉ Email Notification");notify_email_btn.setMinimumHeight(42);notify_email_btn.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Fixed);notify_row.addWidget(notify_email_btn,1)
+        compliance_layout.addLayout(notify_row)
         compliance_table = QTableWidget()
         compliance_table.setColumnCount(6)
         compliance_table.setHorizontalHeaderLabels(["Employee ID", "Name", "Company", "Trade", "Non-compliant", "Expired"])
@@ -18531,7 +18644,10 @@ class MainWindow(QMainWindow):
         compliance_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         compliance_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         compliance_table.setMinimumHeight(200)
-        compliance_layout.addWidget(compliance_table, 1)
+        compliance_table.hide()  # DASHBOARD CHARTS V1 register removed from dashboard
+        chart_label=QLabel("Click Apply / Refresh to load charts");chart_label.setMinimumHeight(330);chart_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        chart_label.setStyleSheet("background:white;border:1px solid #d0d7e3;border-radius:8px;")
+        compliance_layout.addWidget(chart_label,1)
 
         # =====================================================================
         # TAB 6 — Tracking Register (full screen + actions only)
@@ -18572,8 +18688,8 @@ class MainWindow(QMainWindow):
         track_frozen.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         track_frozen.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         track_frozen.verticalHeader().setVisible(False)
-        track_frozen.setMinimumWidth(620)
-        track_frozen.setMaximumWidth(760)
+        track_frozen.setMinimumWidth(328)
+        track_frozen.setMaximumWidth(340)
         track_frozen.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         track_frozen.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         track_frozen.horizontalHeader().setStretchLastSection(True)
@@ -18585,9 +18701,10 @@ class MainWindow(QMainWindow):
         track_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         track_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         track_table.verticalHeader().setVisible(False)
-        track_table.horizontalHeader().setDefaultSectionSize(130)
-        track_table.verticalHeader().setDefaultSectionSize(52)
+        track_table.horizontalHeader().setDefaultSectionSize(96)
+        track_table.verticalHeader().setDefaultSectionSize(44)
         track_table.setWordWrap(True)
+        track_table.setStyleSheet('font-size:10.5px;'); track_frozen.setStyleSheet('font-size:10.5px;')
         track_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         track_table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         track_container_layout.addWidget(track_frozen)
@@ -18713,7 +18830,8 @@ class MainWindow(QMainWindow):
 
                     req_map = {x[0]: x for x in reqs}
                     for offset, cname in enumerate(course_set):
-                        if cname not in req_map:
+                        _existing_rec = latest_record(emp["id"], cname)
+                        if cname not in req_map and not _existing_rec:
                             it = QTableWidgetItem("— / Click to add")
                             it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                             it.setToolTip("Not required for this trade — double-click or use Edit to log training anyway")
@@ -18726,8 +18844,8 @@ class MainWindow(QMainWindow):
                             })
                             track_table.setItem(r, offset, it)
                             continue
-                        req, validity = req_map[cname][1], req_map[cname][2]
-                        rec = latest_record(emp["id"], cname)
+                        req, validity = (req_map[cname][1], req_map[cname][2]) if cname in req_map else ("Optional", int(grid_state.get("validity",{}).get(cname,0) or 0))
+                        rec = _existing_rec
                         st, train, expiry = status_of(rec, validity)
                         days = None
                         if expiry:
@@ -18757,17 +18875,17 @@ class MainWindow(QMainWindow):
                         it.setBackground(QBrush(bg))
                         it.setForeground(QBrush(fg))
                         track_table.setItem(r, offset, it)
-                    track_frozen.setRowHeight(r, 52)
-                    track_table.setRowHeight(r, 52)
+                    track_frozen.setRowHeight(r, 44)
+                    track_table.setRowHeight(r, 44)
 
-                track_frozen.setColumnWidth(0, 50)
-                track_frozen.setColumnWidth(1, 90)
-                track_frozen.setColumnWidth(2, 150)
-                track_frozen.setColumnWidth(3, 120)
-                track_frozen.setColumnWidth(4, 100)
-                track_frozen.setColumnWidth(5, 150)  # Mandatory % fully visible e.g. 100% (3/3)
+                track_frozen.setColumnWidth(0, 28)
+                track_frozen.setColumnWidth(1, 48)
+                track_frozen.setColumnWidth(2, 80)
+                track_frozen.setColumnWidth(3, 58)
+                track_frozen.setColumnWidth(4, 52)
+                track_frozen.setColumnWidth(5, 62)  # Mandatory % fully visible e.g. 100% (3/3)
                 try:
-                    track_frozen.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+                    track_frozen.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
                 except Exception:
                     pass
                 try:
@@ -18816,6 +18934,25 @@ class MainWindow(QMainWindow):
             compliance_filter_company.blockSignals(False)
             compliance_filter_trade.blockSignals(False)
 
+        compliance_detail_rows={}
+        def show_compliance_detail(key,caption):
+            rows=compliance_detail_rows.get(key,[])
+            dlg=QDialog(self);dlg.setWindowTitle(caption+f" ({len(rows)})");dlg.resize(980,560)
+            lay=QVBoxLayout(dlg);lay.addWidget(QLabel(f"<b>{caption}: {len(rows)} record(s)</b>"))
+            tbl=QTableWidget();tbl.setColumnCount(8)
+            tbl.setHorizontalHeaderLabels(["Employee ID","Name","Company","Trade","Training","Status","Expiry Date","Due Days"])
+            tbl.setRowCount(len(rows));tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            for i,vals in enumerate(rows):
+                for j,v in enumerate(vals):
+                    it=QTableWidgetItem(safe(v));tbl.setItem(i,j,it)
+                    if j==7:
+                        try:
+                            d=int(str(v).split()[0])
+                            it.setBackground(QBrush(QColor("#f4cccc" if d<0 else "#fff2cc" if d<=30 else "#d9ead3")))
+                        except Exception: pass
+            tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+            tbl.horizontalHeader().setStretchLastSection(True);lay.addWidget(tbl)
+            btns=QDialogButtonBox(QDialogButtonBox.StandardButton.Close);btns.rejected.connect(dlg.reject);lay.addWidget(btns);dlg.exec()
         def refresh_compliance_dashboard():
             try:
                 load_grid_state()
@@ -18852,7 +18989,7 @@ class MainWindow(QMainWindow):
             expiring_count = 0
             missing_count = 0
             pending_count = 0
-            exceptions = []
+            exceptions = []; compliance_detail_rows.clear(); _detail={k:[] for k in ('employees','compliance','expired','expiring','expiring7','expiring15','missing','pending','man_hours','required_hours')}
             for emp in kpi_employees:
                 reqs = requirements_for_trade(emp["designation"])
                 non_compliant = 0
@@ -18862,7 +18999,18 @@ class MainWindow(QMainWindow):
                         continue
                     total_required += 1
                     rec = latest_record(emp["id"], cname)
-                    st, _, _ = status_of(rec, validity)
+                    st, _train, _expiry = status_of(rec, validity)
+                    try: _due=(date.fromisoformat(_expiry)-date.today()).days if _expiry else None
+                    except Exception: _due=None
+                    _row=[emp["employee_id"],emp["name"],emp["company"],emp["designation"],cname,st,_expiry or "",("" if _due is None else f"{_due} day(s)")]
+                    _detail["compliance"].append(_row)
+                    if st=="Expired": _detail["expired"].append(_row)
+                    if _due is not None and 0<=_due<=30:
+                        _detail["expiring"].append(_row)
+                        if _due<=7: _detail["expiring7"].append(_row)
+                        if _due<=15: _detail["expiring15"].append(_row)
+                    elif st=="Pending Verification": _detail["pending"].append(_row)
+                    elif st not in ("Valid",): _detail["missing"].append(_row)
                     if st in ("Valid", "Expiring Soon"):
                         compliant_required += 1
                     else:
@@ -18901,10 +19049,24 @@ class MainWindow(QMainWindow):
                     if req != "Mandatory":
                         continue
                     required_hours += float(grid_state["hours"].get(cname, 0) or 0)
+            # Include any active employee training expiring <=30, mandatory or optional
+            _seen={(r[0],r[4],r[6]) for r in _detail["expiring"]}
+            for _r in db.fetchall("""SELECT e.employee_id,e.name,e.company,e.designation,c.course_name,tr.expiry_date,tr.verification_status
+                FROM training_records tr JOIN employees e ON e.id=tr.employee_db_id JOIN training_courses c ON c.id=tr.course_id
+                WHERE COALESCE(e.active,1)=1 AND tr.expiry_date>=date('now') AND tr.expiry_date<=date('now','+30 days')"""):
+                _due=(date.fromisoformat(_r["expiry_date"])-date.today()).days
+                _row=[_r["employee_id"],_r["name"],_r["company"],_r["designation"],_r["course_name"],_r["verification_status"] or "Expiring Soon",_r["expiry_date"],f"{_due} day(s)"]
+                if (_row[0],_row[4],_row[6]) not in _seen:
+                    _detail["expiring"].append(_row)
+                    if _due<=7: _detail["expiring7"].append(_row)
+                    if _due<=15: _detail["expiring15"].append(_row)
+            _detail["employees"]=[[e["employee_id"],e["name"],e["company"],e["designation"],"","","",""] for e in kpi_employees]
+            _detail["man_hours"]=_detail["compliance"];_detail["required_hours"]=_detail["compliance"]
+            compliance_detail_rows.update(_detail)
             compliance_values["employees"].setText(str(len(kpi_employees)))
             compliance_values["compliance"].setText(f"{compliance_pct:.0f}%")
             compliance_values["expired"].setText(str(expired_count))
-            compliance_values["expiring"].setText(str(expiring_count))
+            compliance_values["expiring"].setText(str(len(_detail["expiring"])))
             compliance_values["missing"].setText(str(missing_count))
             compliance_values["pending"].setText(str(pending_count))
             compliance_values["man_hours"].setText(f"{man_hours:.0f}")
@@ -18928,7 +19090,77 @@ class MainWindow(QMainWindow):
                     compliance_table.setItem(row_idx, col_idx, QTableWidgetItem(value))
             compliance_table.sortItems(4, Qt.SortOrder.DescendingOrder)
 
-        compliance_refresh.clicked.connect(refresh_compliance_dashboard)
+        def draw_dashboard_charts():
+            try:
+                from PySide6.QtGui import QPixmap,QPainter,QBrush,QPen,QFont
+                W,H=1180,330;pix=QPixmap(W,H);pix.fill(QColor("white"));pt=QPainter(pix)
+                pt.setFont(QFont("Arial",13,QFont.Weight.Bold));pt.setPen(QColor("#17365D"))
+                pt.drawText(40,30,"Training Status — Bar Chart");pt.drawText(700,30,"Compliance — Pie Chart")
+                expired=len(compliance_detail_rows.get("expired",[]));exp7=len(compliance_detail_rows.get("expiring7",[]))
+                exp30=len(compliance_detail_rows.get("expiring",[]));missing=len(compliance_detail_rows.get("missing",[]))
+                pending=len(compliance_detail_rows.get("pending",[]))
+                try: valid=max(0,int(compliance_values["employees"].text() or 0))
+                except: valid=0
+                data=[("Expired",expired,"#D64545"),("≤7 Days",exp7,"#F2994A"),("≤30 Days",exp30,"#F2C94C"),("Not Done",missing,"#7A8699"),("Pending",pending,"#2D9CDB")]
+                mx=max([v for _,v,_ in data]+[1]);x=55
+                for label,val,color in data:
+                    bh=int(210*val/mx);pt.setBrush(QBrush(QColor(color)));pt.setPen(QPen(QColor(color)))
+                    pt.drawRect(x,275-bh,72,bh);pt.setPen(QColor("#17365D"));pt.setFont(QFont("Arial",11,QFont.Weight.Bold))
+                    pt.drawText(x,265-bh,72,20,Qt.AlignmentFlag.AlignCenter,str(val))
+                    pt.setFont(QFont("Arial",10));pt.drawText(x-8,282,88,20,Qt.AlignmentFlag.AlignCenter,label);x+=105
+                total=sum(v for _,v,_ in data)
+                if total==0: data=[("No Issues",1,"#27AE60")];total=1
+                start=90
+                for label,val,color in data:
+                    if not val: continue
+                    span=int(360*val/total);pt.setBrush(QBrush(QColor(color)));pt.setPen(QPen(QColor("white"),2))
+                    pt.drawPie(720,55,230,230,start*16,-span*16);start-=span
+                y=80;pt.setFont(QFont("Arial",11))
+                for label,val,color in data:
+                    pt.setBrush(QBrush(QColor(color)));pt.setPen(QPen(QColor(color)));pt.drawRect(975,y-12,16,16)
+                    pt.setPen(QColor("#17365D"));pt.drawText(1000,y,f"{label}: {val}");y+=30
+                pt.end();chart_label.setPixmap(pix)
+            except Exception as e: chart_label.setText(f"Chart error: {e}")
+        def _update_notify_banner():
+            labels={"expired":"🔴 Expired","expiring7":"🟠 Expiring ≤7 Days","expiring15":"🟡 Expiring ≤15 Days","expiring":"🟡 Expiring ≤30 Days"}
+            for k,b in notify_buttons.items():
+                n=len(compliance_detail_rows.get(k,[]));b.setText(f"{labels[k]}: {n}")
+                b.setStyleSheet("font-weight:700;color:#7a1f1f;background:#fde8e8;border:1px solid #e57373;border-radius:6px;" if k=="expired" and n else
+                                "font-weight:700;color:#7a4a00;background:#fff4d6;border:1px solid #e6c15c;border-radius:6px;" if n else
+                                "font-weight:700;color:#1f5c2e;background:#e6f4ea;border:1px solid #8bc79a;border-radius:6px;")
+        for _k,_b in notify_buttons.items():
+            _b.clicked.connect(lambda _=False,k=_k: show_compliance_detail(k,_b.text()))
+        def send_training_email_notification():
+            rows=(compliance_detail_rows.get("expired",[])+compliance_detail_rows.get("expiring",[]))
+            if not rows: return QMessageBox.information(self,"Training Notification","No expired or expiring ≤30 days training.")
+            dlg=QDialog(self);dlg.setWindowTitle("Email Training Expiry Notification");dlg.setMinimumWidth(520)
+            form=QFormLayout(dlg);fields={}
+            for k,label,default in [("host","SMTP Host","smtp.gmail.com"),("port","SMTP Port","587"),
+             ("user","Sender Email",safe(db.setting("training_notify_sender",""))),
+             ("recipients","Recipients (comma separated)",safe(db.setting("training_notify_recipients","")))]:
+                w=QLineEdit(default);fields[k]=w;form.addRow(label,w)
+            pw=QLineEdit();pw.setEchoMode(QLineEdit.EchoMode.Password);pw.setPlaceholderText("App password - not saved");form.addRow("Email App Password",pw)
+            form.addRow(QLabel(f"{len(rows)} expired/expiring record(s) will be emailed. Password is not saved."))
+            btns=QDialogButtonBox(QDialogButtonBox.StandardButton.Save|QDialogButtonBox.StandardButton.Cancel);form.addRow(btns)
+            def _send():
+                import smtplib
+                from email.message import EmailMessage
+                sender=fields["user"].text().strip();recips=[x.strip() for x in fields["recipients"].text().split(",") if x.strip()]
+                if not sender or not recips or not pw.text(): return QMessageBox.warning(dlg,"Required","Sender, recipients and app password required.")
+                body="Training expiry notification\n\n"+"\n".join(" | ".join(safe(x) for x in r) for r in rows)
+                msg=EmailMessage();msg["Subject"]=f"Training Expiry Notification - {len(rows)} record(s)";msg["From"]=sender;msg["To"]=", ".join(recips);msg.set_content(body)
+                try:
+                    with smtplib.SMTP(fields["host"].text().strip(),int(fields["port"].text() or 587),timeout=30) as s:
+                        s.starttls();s.login(sender,pw.text());s.send_message(msg)
+                    db.set_setting("training_notify_sender",sender);db.set_setting("training_notify_recipients",", ".join(recips))
+                    QMessageBox.information(dlg,"Sent","Training notification email sent.");dlg.accept()
+                except Exception as e: QMessageBox.critical(dlg,"Email Failed",str(e))
+            btns.accepted.connect(_send);btns.rejected.connect(dlg.reject);dlg.exec()
+        notify_email_btn.clicked.connect(send_training_email_notification)
+        _orig_refresh_compliance=refresh_compliance_dashboard
+        def refresh_compliance_dashboard_notify():
+            _orig_refresh_compliance();_update_notify_banner();draw_dashboard_charts()
+        compliance_refresh.clicked.connect(refresh_compliance_dashboard_notify)
 
         def log_or_edit_cell(row=None, column=None):
             """Edit any training cell (mandatory or not). Log date, expiry, provider, certificate."""
@@ -18987,12 +19219,12 @@ class MainWindow(QMainWindow):
             form = QFormLayout(dlg)
             form.addRow(QLabel(f"Employee: {safe(emp['employee_id'])} · {safe(emp['name'])}"))
             form.addRow(QLabel(f"Requirement: {req or 'Optional'} · Validity: {validity} months"))
-            d_train = QDateEdit(QDate.currentDate()); d_train.setCalendarPopup(True); d_train.setDisplayFormat("yyyy-MM-dd")
+            d_train = QDateEdit(QDate.currentDate()); d_train.setCalendarPopup(True); d_train.setDisplayFormat("yyyy-MM-dd"); d_train.setKeyboardTracking(True)
             if rec and safe(rec["training_date"]):
                 td = QDate.fromString(safe(rec["training_date"]), "yyyy-MM-dd")
                 if td.isValid():
                     d_train.setDate(td)
-            d_exp = QDateEdit(QDate.currentDate()); d_exp.setCalendarPopup(True); d_exp.setDisplayFormat("yyyy-MM-dd")
+            d_exp = QDateEdit(QDate.currentDate()); d_exp.setCalendarPopup(True); d_exp.setDisplayFormat("yyyy-MM-dd"); d_exp.setKeyboardTracking(True)
             no_expiry = QCheckBox("No expiry — this course does not expire")
             no_expiry.setChecked(bool(not validity and not (rec and safe(rec["expiry_date"]))))
             d_exp.setEnabled(not no_expiry.isChecked())
@@ -19097,6 +19329,7 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
                 dlg.accept()
+                QMessageBox.information(self,"Saved",f"Training saved: {cname} on {tdate}")
                 load_tracker()
                 try:
                     refresh_category_registers()
@@ -19107,7 +19340,12 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
 
-            buttons.accepted.connect(save_log)
+            def save_log_safe():
+                try: save_log()
+                except Exception as exc:
+                    logging.exception("Training date save failed")
+                    QMessageBox.critical(dlg,"Training Save Error",str(exc))
+            buttons.accepted.connect(save_log_safe)
             buttons.rejected.connect(dlg.reject)
             dlg.exec()
 
@@ -19251,17 +19489,23 @@ class MainWindow(QMainWindow):
                         JOIN training_courses c ON c.id=tr.course_id
                         WHERE COALESCE(c.training_type,'I') IN ('E','C') AND COALESCE(e.active,1)=1
                         ORDER BY e.name COLLATE NOCASE,tr.training_date DESC""")
-                headers = 11 if code != "I" else 10
+                headers = 12 if code != "I" else 11
                 table.setRowCount(len(rows))
                 for ri, row in enumerate(rows):
                     ttype = safe(row["training_type"] if "training_type" in row.keys() else "I")
                     type_label = {"I":"Internal","E":"External","C":"Client"}.get(ttype, ttype)
+                    try: _due=(date.fromisoformat(safe(row["expiry_date"]))-date.today()).days if safe(row["expiry_date"]) else None
+                    except Exception: _due=None
+                    due_txt="No expiry" if _due is None else (f"{_due} day(s) left" if _due>=0 else f"{abs(_due)} day(s) overdue")
                     if code == "I":
-                        vals = [row["employee_id"],row["name"],row["designation"],row["company"],row["course_name"],row["provider"],row["training_date"],row["expiry_date"],row["certificate_no"],row["verification_status"]]
+                        vals = [row["employee_id"],row["name"],row["designation"],row["company"],row["course_name"],row["provider"],row["training_date"],row["expiry_date"],due_txt,row["certificate_no"],row["verification_status"]]
                     else:
-                        vals = [row["employee_id"],row["name"],row["designation"],row["company"],row["course_name"],type_label,row["provider"],row["training_date"],row["expiry_date"],row["certificate_no"],row["verification_status"]]
+                        vals = [row["employee_id"],row["name"],row["designation"],row["company"],row["course_name"],type_label,row["provider"],row["training_date"],row["expiry_date"],due_txt,row["certificate_no"],row["verification_status"]]
                     for ci, val in enumerate(vals):
                         it = QTableWidgetItem(safe(val)); table.setItem(ri,ci,it)
+                        if val==due_txt:
+                            it.setBackground(QBrush(QColor("#e7e6e6" if _due is None else "#f4cccc" if _due<0 else "#fff2cc" if _due<=30 else "#d9ead3")))
+                            it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                     table.item(ri,0).setData(Qt.ItemDataRole.UserRole,int(row["id"]))
 
 
@@ -19436,8 +19680,8 @@ class MainWindow(QMainWindow):
         page_i = QWidget(); pl_i = QVBoxLayout(page_i); tools_i = QHBoxLayout()
         add_i = QPushButton("Register Internal Training"); ref_i = QPushButton("Refresh"); del_i = QPushButton("Delete Selected"); exp_i = QPushButton("Export Word / Excel")
         tools_i.addWidget(add_i); tools_i.addWidget(ref_i); tools_i.addWidget(del_i); tools_i.addWidget(exp_i); tools_i.addStretch(); pl_i.addLayout(tools_i)
-        table_i = QTableWidget(0,10)
-        table_i.setHorizontalHeaderLabels(["Employee ID","Name","Trade / Designation","Company","Training Name","Provider","Completion Date","Expiry Date","Certificate / Ref.","Status"])
+        table_i = QTableWidget(0,11)
+        table_i.setHorizontalHeaderLabels(["Employee ID","Name","Trade / Designation","Company","Training Name","Provider","Completion Date","Expiry Date","Due Days","Certificate / Ref.","Status"])
         table_i.setAlternatingRowColors(True); table_i.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table_i.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents); table_i.horizontalHeader().setStretchLastSection(True)
         pl_i.addWidget(table_i,1)
@@ -19453,7 +19697,7 @@ class MainWindow(QMainWindow):
         tools_e.addWidget(add_e); tools_e.addWidget(ref_e); tools_e.addWidget(del_e); tools_e.addWidget(exp_e); tools_e.addStretch(); pl_e.addLayout(tools_e)
         hint_e = QLabel("External Training Register includes Client training, TPI, Certification body, Vendor and Regulatory external courses.")
         hint_e.setWordWrap(True); hint_e.setStyleSheet("color:#17365D;padding:4px;"); pl_e.addWidget(hint_e)
-        table_e = QTableWidget(0,11)
+        table_e = QTableWidget(0,12)
         table_e.setHorizontalHeaderLabels(["Employee ID","Name","Trade / Designation","Company","Training Name","Type (External/Client/TPI/…)","Provider","Completion Date","Expiry Date","Certificate / Ref.","Status"])
         table_e.setAlternatingRowColors(True); table_e.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table_e.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents); table_e.horizontalHeader().setStretchLastSection(True)
@@ -19722,12 +19966,57 @@ class MainWindow(QMainWindow):
             load_tracker()
         except Exception:
             logging.exception("initial tracking load failed")
+        # EMAIL NOTIFICATION TAB V1
+        email_page=QWidget(); email_layout=QVBoxLayout(email_page)
+        email_layout.addWidget(QLabel("<h2>Email Notification</h2><p>Expired and expiring training notification. Refresh Compliance Dashboard first to load latest list.</p>"))
+        email_summary=QLabel("No notification list loaded yet. Open Compliance Dashboard and Apply / Refresh.")
+        email_summary.setWordWrap(True);email_layout.addWidget(email_summary)
+        email_form=QFormLayout(); email_fields={}
+        for _k,_label,_default in [("host","SMTP Host","smtp.gmail.com"),("port","SMTP Port","587"),
+         ("user","Sender Email",safe(db.setting("training_notify_sender",""))),
+         ("recipients","Recipients (comma separated)",safe(db.setting("training_notify_recipients","")))]:
+            _w=QLineEdit(_default);email_fields[_k]=_w;email_form.addRow(_label,_w)
+        email_pw=QLineEdit();email_pw.setEchoMode(QLineEdit.EchoMode.Password);email_pw.setPlaceholderText("App password - not saved")
+        email_form.addRow("Email App Password",email_pw);email_layout.addLayout(email_form)
+        email_btn_row=QHBoxLayout()
+        email_refresh_btn=QPushButton("Refresh Notification List");email_send_btn=QPushButton("Send Email Notification")
+        email_btn_row.addWidget(email_refresh_btn);email_btn_row.addWidget(email_send_btn);email_layout.addLayout(email_btn_row)
+        email_table=QTableWidget();email_table.setColumnCount(8)
+        email_table.setHorizontalHeaderLabels(["Employee ID","Name","Company","Trade","Training","Status","Expiry Date","Due Days"])
+        email_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers);email_layout.addWidget(email_table,1)
+        def refresh_email_tab():
+            refresh_compliance_dashboard_notify()
+            rows=compliance_detail_rows.get("expired",[])+compliance_detail_rows.get("expiring",[])
+            email_summary.setText(f"Expired: {len(compliance_detail_rows.get('expired',[]))} | Expiring ≤7: {len(compliance_detail_rows.get('expiring7',[]))} | Expiring ≤15: {len(compliance_detail_rows.get('expiring15',[]))} | Expiring ≤30: {len(compliance_detail_rows.get('expiring',[]))} | Total email records: {len(rows)}")
+            email_table.setRowCount(len(rows))
+            for i,vals in enumerate(rows):
+                for j,v in enumerate(vals): email_table.setItem(i,j,QTableWidgetItem(safe(v)))
+            email_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+            email_table.horizontalHeader().setStretchLastSection(True)
+        def send_email_tab():
+            rows=compliance_detail_rows.get("expired",[])+compliance_detail_rows.get("expiring",[])
+            if not rows: return QMessageBox.information(self,"Email Notification","No expired/expiring records. Refresh first.")
+            import smtplib
+            from email.message import EmailMessage
+            sender=email_fields["user"].text().strip();recips=[x.strip() for x in email_fields["recipients"].text().split(",") if x.strip()]
+            if not sender or not recips or not email_pw.text(): return QMessageBox.warning(self,"Required","Sender, recipients and app password required.")
+            msg=EmailMessage();msg["Subject"]=f"Training Expiry Notification - {len(rows)} record(s)";msg["From"]=sender;msg["To"]=", ".join(recips)
+            msg.set_content("Training expiry notification\n\n"+"\n".join(" | ".join(safe(x) for x in r) for r in rows))
+            try:
+                with smtplib.SMTP(email_fields["host"].text().strip(),int(email_fields["port"].text() or 587),timeout=30) as s:
+                    s.starttls();s.login(sender,email_pw.text());s.send_message(msg)
+                db.set_setting("training_notify_sender",sender);db.set_setting("training_notify_recipients",", ".join(recips))
+                QMessageBox.information(self,"Sent","Training notification email sent.")
+            except Exception as e: QMessageBox.critical(self,"Email Failed",str(e))
+        email_refresh_btn.clicked.connect(refresh_email_tab);email_send_btn.clicked.connect(send_email_tab)
         tabs.addTab(track_page, "5. Tracking Register")
         tabs.addTab(master_page, "6. Master Training Register")
         tabs.addTab(category_pages["I"], "7. Internal Training Register")
         tabs.addTab(category_pages["E"], "8. External Training Register")
+        tabs.addTab(email_page, "9. Email Notification")
         # Compliance dashboard kept at the end (optional overview)
-        tabs.addTab(compliance_page, "Compliance Dashboard")
+        _comp_scroll=QScrollArea();_comp_scroll.setWidgetResizable(True);_comp_scroll.setWidget(compliance_page)
+        tabs.insertTab(0, _comp_scroll, "1. Compliance Dashboard")  # TRAINING IMPROVE V1
         # Lazy load: heavy refreshes only when the related tab is first selected (fast first open)
         _training_tab_loaded = {"grid": False, "track": False, "master": False, "compliance": False, "registers": False}
 

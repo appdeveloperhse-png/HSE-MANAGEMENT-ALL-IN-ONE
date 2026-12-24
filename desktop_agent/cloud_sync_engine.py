@@ -52,6 +52,7 @@ class CloudSyncEngine:
             "closeouts_created": 0,
             "closeout_evidence_synced": 0,
             "capas_synced": 0,
+            "generic_modules_synced": 0,
             "capas_uploaded": 0,
             "capas_downloaded": 0,
             "capas_updated_from_cloud": 0,
@@ -329,8 +330,53 @@ class CloudSyncEngine:
         ))
         connection.commit()
 
+
+    def _import_cloud_only_observations(self, connection):
+        """Import web/cloud-created observations not yet on desktop."""
+        try:
+            cloud_records = self.client.list_observations(site_id=self.site_id)
+        except Exception as error:
+            self._record_error("Cloud observation list", error); return
+        if not isinstance(cloud_records, list):
+            return
+        columns = [r[1] for r in connection.execute("PRAGMA table_info(observations)")]
+        for cloud in cloud_records:
+            cloud_id = cloud.get("id")
+            if not cloud_id:
+                continue
+            mapped = connection.execute(
+                "SELECT local_id FROM cloud_sync_mapping WHERE local_table='observations' AND cloud_id=?",
+                (str(cloud_id),)).fetchone()
+            if mapped:
+                continue
+            payload = dict(cloud.get("payload") or {})
+            number = payload.get("number") or cloud.get("observation_number") or ""
+            existing = connection.execute(
+                "SELECT id FROM observations WHERE number=?", (number,)).fetchone()
+            if existing:
+                self._record_error(f"Observation {number}",
+                    "Local observation with same number exists but is not mapped. Preserved, not overwritten.")
+                continue
+            fields = [c for c in columns if c != "id" and c in payload]
+            if "number" not in fields:
+                continue
+            cur = connection.execute(
+                f"INSERT INTO observations ({','.join(fields)}) VALUES ({','.join('?'*len(fields))})",
+                [payload.get(f) for f in fields])
+            local_id = cur.lastrowid
+            connection.commit()
+            self._save_mapping(connection, "observations", local_id, cloud_id)
+            row = connection.execute("SELECT * FROM observations WHERE id=?", (local_id,)).fetchone()
+            local_payload = {k: row[k] for k in row.keys() if k != "id"}
+            self._save_observation_state(connection, local_id, cloud_id,
+                local_payload, payload, cloud.get("updated_at", ""))
+            if hasattr(self, "eligible_observation_ids"):
+                self.eligible_observation_ids.add(local_id)
+            self.results["observations_synced"] += 1
+
     def _sync_observations(self, connection):
         self._ensure_observation_state_table(connection)
+        self._import_cloud_only_observations(connection)
         rows = connection.execute("""
             SELECT *
             FROM observations
@@ -1253,6 +1299,14 @@ class CloudSyncEngine:
 
             self._sync_closeout_evidence(connection)
 
+            try:
+                try:
+                    from desktop_agent.generic_module_sync import sync_generic_modules
+                except ModuleNotFoundError:
+                    from generic_module_sync import sync_generic_modules
+                sync_generic_modules(self.client, self.database_path, self.site_id, self.results)
+            except Exception as exc:
+                self.results["errors"].append({"item": "Generic module sync", "error": str(exc)})
             return dict(self.results)
 
         finally:
