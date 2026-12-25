@@ -1779,8 +1779,8 @@ def open_capa_action_evidence_dialog(parent, capa_id, on_saved=None):
 
     dialog = QDialog(parent)
     dialog.setWindowTitle(f"Corrective Action Evidence — {safe(row['number'])}")
-    dialog.resize(900, 620)
-    fit_dialog_to_desktop(dialog, 0.82, 0.82)
+    dialog.resize(1100, 820)
+    fit_dialog_to_desktop(dialog, 0.95, 0.92)
     outer = QVBoxLayout(dialog)
     heading = QLabel(
         f"CAPA: {safe(row['number'])}    |    Observation: {safe(row['reference_number']) or 'Not linked'}\n"
@@ -1811,24 +1811,7 @@ def open_capa_action_evidence_dialog(parent, capa_id, on_saved=None):
             if not source.is_file(): continue
             dest=ATTACH_DIR/f"{safe(row['number'])}_closeout_{source.name}";counter=1
             while dest.exists(): dest=ATTACH_DIR/f"{safe(row['number'])}_closeout_{counter}_{source.name}";counter+=1
-            shutil.copy2(source,dest);saved.append(str(dest))
-        if saved:
-            actions[0]["evidence"]=list(dict.fromkeys(list(actions[0].get("evidence") or [])+saved))
-            actions[0]["has_evidence"]=True;refresh_grid()
-            QMessageBox.information(dialog,"Uploaded",f"{len(saved)} close-out evidence file(s) uploaded. Click Save/Submit.")
-    upload_top.clicked.connect(_upload_top);outer.addWidget(upload_top)
-    upload_top=QPushButton("Upload Close-out Evidence");upload_top.setMinimumHeight(40)
-    upload_top.setStyleSheet("background:#0f4c81;color:white;font-weight:900;")
-    def _upload_top():
-        paths,_=QFileDialog.getOpenFileNames(dialog,"Upload Close-out Evidence","","Evidence Files (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.pdf *.doc *.docx *.xls *.xlsx *.txt);;All Files (*)")
-        if not paths: return
-        saved=[]
-        for source_name in paths:
-            source=Path(source_name)
-            if not source.is_file(): continue
-            dest=ATTACH_DIR/f"{safe(row['number'])}_closeout_{source.name}";counter=1
-            while dest.exists(): dest=ATTACH_DIR/f"{safe(row['number'])}_closeout_{counter}_{source.name}";counter+=1
-            shutil.copy2(source,dest);saved.append(str(dest))
+            ATTACH_DIR.mkdir(parents=True,exist_ok=True);shutil.copy2(source,dest);saved.append(str(dest))
         if saved:
             actions[0]["evidence"]=list(dict.fromkeys(list(actions[0].get("evidence") or [])+saved))
             actions[0]["has_evidence"]=True;refresh_grid()
@@ -9619,6 +9602,8 @@ class MainWindow(QMainWindow):
                     approval_status = "Not Submitted"
                     approval_by = ""
                     approval_date = ""
+                if safe(row["status"]).strip().casefold() == "closed" and "approved" in safe(row["verification"]).casefold():
+                    approval_status = "Approved"
                 approval_display = approval_status + (f" | {approval_by} | {approval_date}" if approval_by else "")
                 # Show Observation Detail and Corrective Action(s) as wrapped paragraphs (not a single long line).
                 obs_para = safe(row["observation"]).replace("\r", "\n").strip()
@@ -10057,8 +10042,8 @@ class MainWindow(QMainWindow):
 
             dialog = QDialog(self)
             dialog.setWindowTitle(f"Observation Close-out Evidence — {safe(obs['number'])}")
-            dialog.resize(900, 620)
-            fit_dialog_to_desktop(dialog, 0.82, 0.82)
+            dialog.resize(1100, 820)
+            fit_dialog_to_desktop(dialog, 0.95, 0.92)
             dialog.setStyleSheet(
                 "QDialog{background:#e8eef5;}"
                 "QLabel{color:#061018;font-weight:700;}"
@@ -10134,7 +10119,7 @@ class MainWindow(QMainWindow):
             cards_grid.setContentsMargins(6, 6, 6, 6)
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
-            scroll.setMinimumHeight(360)
+            scroll.setMinimumHeight(220)
             scroll.setWidget(cards_host)
             outer.addWidget(scroll, 1)
 
@@ -10243,6 +10228,7 @@ class MainWindow(QMainWindow):
                                 dest = ATTACH_DIR / f"{safe(obs['number'])}_A{index+1}_{counter}_{source.name}"
                                 counter += 1
                             try:
+                                ATTACH_DIR.mkdir(parents=True, exist_ok=True)
                                 shutil.copy2(source, dest)
                                 saved.append(str(dest))
                                 new_files.append(dest)

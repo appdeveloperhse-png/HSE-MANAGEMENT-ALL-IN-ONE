@@ -374,7 +374,36 @@ class CloudSyncEngine:
                 self.eligible_observation_ids.add(local_id)
             self.results["observations_synced"] += 1
 
+    def _delete_missing_local_observations(self, connection):
+        rows = connection.execute(
+            "SELECT local_id, cloud_id FROM cloud_sync_mapping "
+            "WHERE local_table='observations' AND cloud_id != '' "
+            "AND cloud_id NOT LIKE 'PENDING:%'"
+        ).fetchall()
+        for row in rows:
+            local_id, cloud_id = row[0], row[1]
+            exists = connection.execute(
+                "SELECT id FROM observations WHERE id=?", (local_id,)
+            ).fetchone()
+            if exists:
+                continue
+            try:
+                self.client._request(
+                    "DELETE", f"/api/v1/observations/{cloud_id}",
+                    headers=self.client._authorization_headers())
+            except Exception as error:
+                if "404" not in str(error):
+                    self._record_error(
+                        f"Delete sync observation {local_id}", error)
+                    continue
+            connection.execute(
+                "UPDATE cloud_sync_mapping SET sync_status='deleted' "
+                "WHERE local_table='observations' AND local_id=?",
+                (local_id,))
+        connection.commit()
+
     def _sync_observations(self, connection):
+        self._delete_missing_local_observations(connection)
         self._ensure_observation_state_table(connection)
         self._import_cloud_only_observations(connection)
         rows = connection.execute("""
@@ -401,6 +430,8 @@ class CloudSyncEngine:
                 }
                 mapping = self._get_mapping(
                     connection, "observations", local_id)
+                if mapping and mapping["sync_status"] == "deleted":
+                    continue
                 cloud_id = mapping["cloud_id"] if mapping else None
 
                 if not cloud_id:
@@ -492,6 +523,32 @@ class CloudSyncEngine:
                 self.results["observations_synced"] += 1
 
             except Exception as error:
+                if "404" in str(error) and "Observation not found" in str(error):
+                    # Deleted on web/cloud: delete the desktop copy too.
+                    for _tbl,_col in (
+                        ("observation_closeout_evidence","observation_id"),
+                        ("observation_attachments","observation_id"),
+                    ):
+                        if self._table_exists(connection,_tbl):
+                            connection.execute(
+                                f"DELETE FROM {_tbl} WHERE {_col}=?",
+                                (local_id,))
+                    if self._table_exists(
+                            connection,"cloud_observation_sync_state"):
+                        connection.execute(
+                            "DELETE FROM cloud_observation_sync_state "
+                            "WHERE CAST(local_id AS TEXT)=?",
+                            (str(local_id),))
+                    connection.execute(
+                        "DELETE FROM observations WHERE id=?",
+                        (local_id,))
+                    connection.execute(
+                        "UPDATE cloud_sync_mapping SET sync_status='deleted' "
+                        "WHERE local_table='observations' AND local_id=?",
+                        (str(local_id),))
+                    connection.commit()
+                    self.results["observations_synced"] += 1
+                    continue
                 self._record_error(
                     f"Observation {local_id}", error)
 
@@ -503,6 +560,7 @@ class CloudSyncEngine:
         rows = connection.execute("""
             SELECT id, observation_id, file_path
             FROM observation_attachments
+            WHERE COALESCE(attachment_type,'') NOT LIKE '%Close-out%'
             ORDER BY id
         """).fetchall()
 
@@ -537,6 +595,9 @@ class CloudSyncEngine:
                     raise RuntimeError(
                         "Parent observation is not synchronized."
                     )
+
+                if cloud_observation["sync_status"] == "deleted":
+                    continue
 
                 self._check_pending_mapping(
                     cloud_observation,
@@ -588,6 +649,71 @@ class CloudSyncEngine:
                     f"Observation attachment {local_attachment_id}",
                     error,
                 )
+
+
+    def _download_cloud_observation_attachments(self, connection):
+        """Web-uploaded attachments/close-out evidence -> desktop."""
+        rows = connection.execute(
+            "SELECT local_id, cloud_id FROM cloud_sync_mapping "
+            "WHERE local_table='observations' "
+            "AND sync_status='synced' "
+            "AND cloud_id NOT LIKE 'PENDING:%'").fetchall()
+        attach_dir = Path(self.database_path).parent.parent / "attachments"
+        attach_dir.mkdir(parents=True, exist_ok=True)
+        for local_id, cloud_id in rows:
+            try:
+                cloud_atts = self.client.list_observation_attachments(
+                    cloud_id) or []
+            except Exception as error:
+                self._record_error(
+                    f"Attachment list observation {local_id}", error)
+                continue
+            for att in cloud_atts:
+                cloud_att_id = str(att.get("id") or "")
+                if not cloud_att_id:
+                    continue
+                known = connection.execute(
+                    "SELECT local_id FROM cloud_sync_mapping "
+                    "WHERE cloud_id=?", (cloud_att_id,)).fetchone()
+                if known:
+                    continue
+                try:
+                    name = self._safe_attachment_filename(
+                        att.get("original_filename") or "attachment")
+                    dest = attach_dir / f"cloud_{cloud_att_id[:8]}_{name}"
+                    self.client.download_observation_attachment(
+                        cloud_att_id, str(dest))
+                    is_closeout = bool(att.get("closeout_id"))
+                    cur = connection.execute(
+                        "INSERT INTO observation_attachments "
+                        "(observation_id,file_path,attachment_type) "
+                        "VALUES (?,?,?)",
+                        (int(local_id), str(dest),
+                         "Close-out Evidence" if is_closeout
+                         else "Evidence"))
+                    self._save_mapping(
+                        connection, "observation_attachments",
+                        cur.lastrowid, cloud_att_id)
+                    if is_closeout and self._table_exists(
+                            connection, "observation_closeout_evidence"):
+                        cur2 = connection.execute(
+                            "INSERT INTO observation_closeout_evidence "
+                            "(batch_id,observation_id,file_path,"
+                            "review_status) VALUES (?,?,?,?)",
+                            (f"OBS-ACT-{local_id}-1", int(local_id),
+                             str(dest), "Pending Review"))
+                        try:
+                            self._save_mapping(
+                                connection,
+                                "observation_closeout_evidence",
+                                cur2.lastrowid, cloud_att_id + ":evidence")
+                        except Exception:
+                            pass
+                    connection.commit()
+                    self.results["observation_attachments_synced"] += 1
+                except Exception as error:
+                    self._record_error(
+                        f"Attachment download {cloud_att_id}", error)
 
     # ---------------------------------------------------------
     # CLOSE-OUT BATCH MAPPING
@@ -1298,6 +1424,8 @@ class CloudSyncEngine:
             self._sync_observation_attachments(connection)
 
             self._sync_closeout_evidence(connection)
+
+            self._download_cloud_observation_attachments(connection)
 
             try:
                 try:
